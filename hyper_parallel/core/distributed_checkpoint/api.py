@@ -26,6 +26,8 @@ from typing import Any, Optional, Union
 
 import torch.distributed as dist
 
+from hyper_parallel.process_role import is_fake_backend_active
+
 from hyper_parallel.core.distributed_checkpoint.async_persist import (
     AsyncSaveResponse,
     FileType,
@@ -68,6 +70,23 @@ from hyper_parallel.core.distributed_checkpoint.utils import (
 
 # Names the gloo persist process of each async save, so several in one job stay apart.
 _async_save_counter = itertools.count()
+
+
+def _is_coordination_rank(rank: int) -> bool:
+    """Report whether this process is the job's checkpoint coordinator.
+
+    Global rank 0 normally is. A fake run is the only process of the job, so it
+    has to take the duty even while standing for a non-zero logical rank: with
+    ``use_collectives`` the coordinator is the only writer of ``.metadata``, and
+    a checkpoint without that file cannot be planned or opened again.
+
+    Args:
+        rank: This process's global rank.
+
+    Returns:
+        True when this process must run the coordinator half of the plan.
+    """
+    return rank == 0 or is_fake_backend_active()
 
 
 @dcp_timer_decorator
@@ -113,7 +132,7 @@ def _save_impl(
     # Get rank and coordinator info
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    is_coordinator = rank == 0
+    is_coordinator = _is_coordination_rank(rank)
 
     # Configure planner
     planner.configure_planner(
@@ -538,7 +557,7 @@ def load(
     else:
         rank = dist.get_rank()
         world_size = dist.get_world_size()
-    is_coordinator = rank == 0
+    is_coordinator = _is_coordination_rank(rank)
 
     # Open the checkpoint. One saved without collectives has no shared metadata to plan
     # against, so a load of it cannot exchange plans however it was asked to.
