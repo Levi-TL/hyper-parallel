@@ -107,9 +107,10 @@ def create_dataloader_parallel_context(
         mesh_context: Trainer mesh state that provides TP, CP, and DP ranks.
         data_index_cache: Whether every Dataset rank may consume an existing index cache.
         tp_source_rank: TP-local source rank, or ``None`` when the loader already
-            distributes batches to all model ranks. Under the fake backend a
-            non-``None`` value is downgraded to ``None``: one process cannot
-            broadcast its own batch to itself as a peer.
+            distributes batches to all model ranks. It is normalized to ``None``
+            for a TP group of one rank (nobody to broadcast to) and under the
+            fake backend (one process cannot broadcast its own batch to itself
+            as a peer).
         shared_storage: Whether Dataset index caches are visible to every process.
         barrier: Optional Dataset-specific long-wait synchronization callback.
 
@@ -117,6 +118,7 @@ def create_dataloader_parallel_context(
         DataLoader rank ownership, cache ownership, and synchronization callbacks.
     """
     device_mesh = getattr(mesh_context, "device_mesh", None)
+    tp_size = int(getattr(mesh_context, "tp_size", 1))
     try:
         world_size = int(dist.get_world_size())
     except (RuntimeError, ValueError):
@@ -130,10 +132,18 @@ def create_dataloader_parallel_context(
         logger.debug("Created standalone DataLoader context: data_index_cache=%s", data_index_cache)
         return dataloader_context
 
-    tp_size = int(getattr(mesh_context, "tp_size", 1))
     if tp_source_rank is not None and not 0 <= tp_source_rank < tp_size:
         raise ValueError("tp_source_rank must be a rank within the TP group or None")
-    if tp_source_rank is not None and tp_size > 1 and _is_fake_backend():
+    if tp_source_rank is not None and tp_size <= 1:
+        # A distributed recipe with a single TP rank (FSDP+CP, e.g.
+        # qwen3_8's tp_size: 1) has no peer to broadcast to: the batch layer
+        # takes its local path for exactly that reason. Normalizing keeps one
+        # answer to "who owns the input" instead of a source rank that cannot
+        # mean anything --- the fake backend's broadcast guard reads this field,
+        # and rejecting a value that cannot mean anything would fail a valid
+        # TP=1 run.
+        tp_source_rank = None
+    if tp_source_rank is not None and _is_fake_backend():
         # Native loading reads on one TP rank and broadcasts the batch out.
         # The fake backend never moves data, so a fake run standing for a
         # non-source TP rank would train on uninitialized buffers. One process

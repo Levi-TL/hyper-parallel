@@ -358,7 +358,12 @@ class TPBatchBroadcaster:
                 batch itself, and fake collectives move no data, so a
                 non-source rank would train on uninitialized buffers.
         """
-        if self.parallel_context.tp_source_rank is not None and _is_fake_backend():
+        tp_size = self.parallel_context.tp_world_size
+        if self.parallel_context.tp_source_rank is not None and tp_size > 1 and _is_fake_backend():
+            # Only a TP group with more than one rank ever broadcasts: at
+            # tp_size == 1 the source rank already holds the batch, and the
+            # local path below hands it on untouched. Raising there would fail a
+            # perfectly good TP=1 fake run (FSDP+CP recipes set tp_size: 1).
             raise RuntimeError(
                 "The fake backend cannot broadcast the batch: this process stands "
                 "for one logical rank, but the batch is read only on TP rank "
@@ -384,7 +389,6 @@ class TPBatchBroadcaster:
             parallel_batch = None
             local_cu_seq_lens = None
 
-        tp_size = self.parallel_context.tp_world_size
         if source_rank is None or tp_size <= 1:
             parallel_batch["cu_seq_lens"] = local_cu_seq_lens
             return parallel_batch
