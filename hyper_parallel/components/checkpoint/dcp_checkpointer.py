@@ -597,6 +597,40 @@ class DistributedCheckpointer(CheckpointerBase):
         _barrier()
         self._publish_latest(save_dir, step)
 
+    @staticmethod
+    def _payload_bytes(value: Any) -> int:
+        """Return the on-disk bytes ``value`` contributes on this rank."""
+        if isinstance(value, dict):
+            return sum(DCPCheckpointer._payload_bytes(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(DCPCheckpointer._payload_bytes(item) for item in value)
+        local = value.to_local() if hasattr(value, "to_local") else value
+        if isinstance(local, torch.Tensor) and local.device.type != "meta":
+            return local.numel() * local.element_size()
+        return 0
+
+    def _log_payload_size(self, payload: Dict[str, Any]) -> None:
+        """Log what this rank persists, split into its model and optimizer halves.
+
+        Per-rank checkpoint files are not comparable by size alone: each rank
+        writes its own shards of both halves, and the two are not symmetric across
+        ranks by construction --- only the owner of a replicated parameter keeps
+        its optimizer state, and a peer's copy is a placeholder. Reporting the
+        split names which half made two ranks differ, instead of leaving it to
+        ``ll`` on the checkpoint directory.
+        """
+        gib = float(1024 ** 3)
+        model_bytes = self._payload_bytes(payload.get("model", {}))
+        optimizer_bytes = self._payload_bytes(payload.get("optimizer", {}))
+        logger.info(
+            "Checkpoint payload on rank %s: model=%.2f GiB, optimizer=%.2f GiB, "
+            "total=%.2f GiB",
+            _get_rank(),
+            model_bytes / gib,
+            optimizer_bytes / gib,
+            (model_bytes + optimizer_bytes) / gib,
+        )
+
     # ------------------------------------------------------------------
     # Save
     # ------------------------------------------------------------------
@@ -649,6 +683,7 @@ class DistributedCheckpointer(CheckpointerBase):
         # Free residual training-step allocations before DCP allocates its
         # collective buffers for the gather pass.
         _empty_cache()
+        self._log_payload_size(payload)
 
         if save_async:
             # Publishing from the persist callback, rather than from the next
