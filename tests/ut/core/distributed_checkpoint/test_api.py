@@ -98,6 +98,26 @@ class TestApi(unittest.TestCase):
         mock_rank.assert_called()
         mock_world_size.assert_called()
 
+    @patch("hyper_parallel.core.distributed_checkpoint.api.is_fake_backend_active", return_value=True)
+    def test_fake_run_coordinates_from_a_nonzero_rank(self, _mock_fake):
+        """
+        Feature: coordinator selection for checkpoint planning.
+        Description: A fake run standing for logical rank 7 of 8.
+        Expectation: It coordinates, because it is the only process and the
+            coordinator is the only writer of the shared .metadata.
+        """
+        self.assertTrue(api_mod._is_coordination_rank(7))  # pylint: disable=protected-access
+
+    @patch("hyper_parallel.core.distributed_checkpoint.api.is_fake_backend_active", return_value=False)
+    def test_real_run_keeps_rank_zero_as_the_only_coordinator(self, _mock_fake):
+        """
+        Feature: coordinator selection for a real distributed run.
+        Description: Any rank other than 0.
+        Expectation: Only rank 0 coordinates, so real runs are unchanged.
+        """
+        self.assertTrue(api_mod._is_coordination_rank(0))  # pylint: disable=protected-access
+        self.assertFalse(api_mod._is_coordination_rank(7))  # pylint: disable=protected-access
+
     @patch("hyper_parallel.core.distributed_checkpoint.api.dist.is_initialized", return_value=False)
     @patch(
         "hyper_parallel.core.distributed_checkpoint.api.dist.get_world_size",
