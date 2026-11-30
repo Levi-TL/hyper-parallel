@@ -780,7 +780,7 @@ class BaseTrainer(Stateful, ABC):
             # Some operators only run on pipeline stages or modality ranks other than rank zero.
             reports = [()] * world_size
             dist.all_gather_object(reports, local_usage)
-        if get_global_rank_safe() == 0:
+        if is_main_process():
             usage = sorted({entry for report in reports for entry in report})
             if usage:
                 rows = [("Op", "Variant", "Backend"), *usage]
