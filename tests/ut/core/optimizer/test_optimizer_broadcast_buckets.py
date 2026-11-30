@@ -83,16 +83,36 @@ def test_state_is_bucketed_by_the_exchange_dtype_not_by_the_local_dtype():
     assert tensors[0].dtype is torch.bfloat16, "the owner keeps its own state dtype"
 
 
-def test_a_rank_without_ownership_receives_a_float32_placeholder():
-    """The placeholder has to be the exchange dtype, so pack/unpack stays matched."""
+def test_a_rank_without_ownership_receives_a_placeholder_in_the_parameter_dtype():
+    """The peer's placeholder is also what it exports, so it must match the owner.
+
+    An fp32 placeholder put the same checkpoint chunk on disk twice with two
+    dtypes: twice the bytes on the peer for identical shard coverage, so the
+    per-rank checkpoint files differed in size.
+    """
     param = torch.nn.Parameter(torch.zeros(4, 8, dtype=torch.bfloat16))
     peer = _probe(param, (object(),))
 
     peer._collect_broadcast_tensors("state", ["exp_avg", "exp_avg_sq"])
 
-    assert peer.state[param]["exp_avg"].dtype is _STATE_BROADCAST_DTYPE
+    assert peer.state[param]["exp_avg"].dtype is param.dtype
     assert peer.state[param]["exp_avg"].shape == param.shape
-    assert peer.state[param]["exp_avg_sq"].dtype is _STATE_BROADCAST_DTYPE
+    assert peer.state[param]["exp_avg_sq"].dtype is param.dtype
+
+
+def test_the_fake_backend_zeroes_state_it_cannot_receive(monkeypatch):
+    """A fake run never receives the owner's copy, so it must not export noise."""
+    monkeypatch.setattr(
+        "hyper_parallel.core.optimizer.optimizer.is_fake_backend_active",
+        lambda: True,
+    )
+    param = torch.nn.Parameter(torch.full((64,), float("nan"), dtype=torch.bfloat16))
+    peer = _probe(param, (object(),))
+
+    peer._collect_broadcast_tensors("state", ["momentum_buffer"])
+
+    assert torch.count_nonzero(peer.state[param]["momentum_buffer"]) == 0
+    assert peer.state[param]["momentum_buffer"].dtype is param.dtype
 
 
 def test_parameter_buckets_keep_the_parameter_dtype():

@@ -30,6 +30,7 @@ from torch.distributed.checkpoint.state_dict import (
 
 from hyper_parallel._ckpt_trace import ckpt_trace
 from hyper_parallel.high_availability.group_registry import recovery_optimizer_subgroup
+from hyper_parallel.process_role import is_fake_backend_active
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.sharding_category import (
     HSDPGroupAssignment,
@@ -777,7 +778,9 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
         parameters are bucketed by their own dtype (identical on every rank by
         construction) and optimizer state by :data:`_STATE_BROADCAST_DTYPE`, which
         is what keeps a rank that owns a state tensor and a rank that does not in
-        the same bucket.
+        the same bucket. The local tensors keep their own dtype, so a placeholder
+        allocated here for a peer is shaped and typed like the owner's state and
+        the exchange buffer narrows back to it on unpack.
 
         Args:
             target: "param" or "state".
@@ -787,6 +790,10 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
             Dict mapping (src_coord, dtype, replicate_pgs) to list of local tensors.
         """
         rank_dtype_tensors = defaultdict(list)
+        zero_filled_state = 0
+        # Hoisted: the answer cannot change mid-loop, and the loop runs over
+        # every parameter of the model.
+        fake_backend = is_fake_backend_active()
 
         for p, (src_coord, replicate_pgs) in self._param_to_broadcast_info.items():
             if target == "param":
@@ -801,23 +808,49 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
                     else:
                         # A rank that does not own this parameter carries no state
                         # for it; it still has to receive the owner's copy, so the
-                        # placeholder must be sized like the owner's buffer. It is
-                        # therefore allocated in the exchange dtype below, not in
-                        # whichever dtype the local state would have had.
-                        placeholder = torch.empty_like(p, dtype=_STATE_BROADCAST_DTYPE)
+                        # placeholder must match the owner's buffer in both shape
+                        # and dtype. Every optimizer here creates state with
+                        # ``zeros_like(grad)``, i.e. in the parameter's dtype, so
+                        # the placeholder is a plain copy of the parameter layout.
+                        #
+                        # Matching the dtype matters beyond the collective: the
+                        # placeholder *is* what this rank exports in state_dict(),
+                        # and it covers the same chunk as the owner's tensor. An
+                        # fp32 placeholder therefore stored one chunk twice with
+                        # two dtypes --- twice the bytes on the peer, so the
+                        # per-rank checkpoint files differed in size for identical
+                        # shard coverage, and a restore took whichever chunk won.
+                        placeholder = torch.empty_like(p)
+                        if fake_backend:
+                            # Under the fake backend the broadcast is a local
+                            # no-op, so nothing ever fills this buffer. Zero it
+                            # instead of leaving uninitialized memory: a fake
+                            # checkpoint then holds "no momentum" for parameters
+                            # this rank does not own, rather than noise.
+                            to_local_if_dtensor(placeholder).zero_()
+                            zero_filled_state += 1
                         param_state[key] = placeholder
                         local_tensor = to_local_if_dtensor(placeholder)
 
                     # Bucketed by the *exchange* dtype, not by the local state's
                     # dtype. The owner of a bf16 parameter keeps bf16 momentum
-                    # while a peer without that state falls back to float32, and
-                    # two ranks packing different element sizes into the same
+                    # while a peer without that state has to allocate something,
+                    # and two ranks packing different element sizes into the same
                     # replicate group issue a broadcast with mismatched counts:
                     # HCCL then never completes, and the rank that moved on to the
                     # next barrier is the one that reports the 507048 timeout.
                     rank_dtype_tensors[
                         (src_coord, _STATE_BROADCAST_DTYPE, replicate_pgs)
                     ].append(local_tensor)
+
+        if zero_filled_state:
+            logger.warning(
+                "Fake run: %d optimizer state tensor(s) belong to a parameter this "
+                "logical rank does not own. A real run would receive them from the "
+                "owning rank; a fake run cannot, so they are written to the "
+                "checkpoint as zeros.",
+                zero_filled_state,
+            )
 
         return rank_dtype_tensors
 
