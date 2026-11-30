@@ -285,6 +285,30 @@ class TestPreparedArrow(unittest.TestCase):
         weighted = ["2", top, "1", left]
         self.assertEqual(resolve_data_paths(weighted, file_suffix=".arrow", distributed_walk=False), weighted)
 
+    def test_fake_run_walks_every_shard_without_duplicates(self):
+        """A fake run assembles the same file list real ranks gather, once each.
+
+        all_gather_object returns this rank's own input in every slot on the
+        fake backend, so leaving the distributed walk in place kept only the
+        shard the standing-for rank happens to walk and appended it once per
+        rank: 1/world_size of the data, duplicated world_size times.
+        """
+        top = self._write("fake/a.arrow", self.rows)
+        left = self._write("fake/left/b.arrow", self.rows)
+        right = self._write("fake/right/c.arrow", self.rows)
+
+        with (patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_rank", return_value=1),
+              patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_world_size", return_value=2),
+              patch("hyper_parallel.data.indexed.indexed_data_config.is_fake_backend_active", return_value=True),
+              patch("hyper_parallel.process_role.is_fake_backend_active", return_value=True),
+              patch("hyper_parallel.data.indexed.indexed_data_config.dist.all_gather_object") as mock_gather):
+            paths = resolve_data_paths(str(self.root / "fake"), file_suffix=".arrow")
+
+        self.assertEqual(paths[0::2], ["1", "1", "1"])
+        self.assertEqual(sorted(paths[1::2]), sorted([top, left, right]))
+        self.assertEqual(len(paths[1::2]), len(set(paths[1::2])))
+        mock_gather.assert_not_called()
+
     def test_yaml_builds_reader_lazily_not_during_target_resolution(self):
         """The reviewer's class selector reaches the Dataset builder through real YAML."""
         path = self._write("data.arrow", self.rows)

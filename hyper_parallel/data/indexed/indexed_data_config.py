@@ -29,7 +29,7 @@ import torch.distributed as dist
 
 from hyper_parallel.high_availability.group_registry import is_recovery_enabled
 from hyper_parallel.data.dataset_logging import get_dataset_logger
-from hyper_parallel.process_role import is_main_process
+from hyper_parallel.process_role import is_fake_backend_active, is_main_process
 
 logger = get_dataset_logger(__name__)
 
@@ -156,6 +156,22 @@ def _discover_indexed_paths(
             elif name.endswith(file_suffix):
                 top_files.append(os.path.splitext(path)[0] if file_suffix == ".bin" else path)
         root_layout = (subdirectories, top_files)
+
+    if is_fake_backend_active():
+        # all_gather_object returns this rank's own input in every slot on the
+        # fake backend, so the gather below would keep only the shard this rank
+        # walks and then append it ``world_size`` times: 1/world_size of the
+        # data, duplicated. Walk every shard in rank order instead, which is
+        # the list the real ``world_size`` ranks assemble between them.
+        if root_layout is None:
+            raise ValueError("The fake run did not provide the indexed directory layout")
+        subdirectories, top_files = root_layout
+        fake_paths = list(top_files)
+        for shard_rank in range(world_size):
+            fake_paths.extend(
+                _walk_data_directories(subdirectories[shard_rank::world_size], file_suffix)
+            )
+        return fake_paths
 
     gathered_layouts: list[tuple[list[str], list[str]] | None] = [None] * world_size
     dist.all_gather_object(gathered_layouts, root_layout)
