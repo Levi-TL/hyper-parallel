@@ -22,10 +22,13 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     LATEST_CHECKPOINT_FILE,
     STEP_PREFIX,
     DistributedCheckpointer,
+    _payload_bytes,
 )
 
 _CHECKPOINTER_MODULE = "hyper_parallel.components.checkpoint.dcp_checkpointer"
@@ -223,6 +226,81 @@ class TestDistributedCheckpointerPublish(unittest.TestCase):
                 3,
                 f"sync save must publish before returning: expected=3, got={published!r}",
             )
+
+
+class TestPayloadByteAccounting(unittest.TestCase):
+    """Verify the per-rank payload split reported at save time.
+
+    The split is only a log line, but it runs inside ``save`` before any byte is
+    written, so a defect in it aborts the save it was meant to describe. That is
+    exactly what an undefined name in the recursion did on a real run: the model
+    was fine, the checkpoint never started.
+    """
+
+    def test_nested_leaves_are_counted_by_element_size(self) -> None:
+        """Feature: Payload accounting. Description: Sum a nested payload.
+        Expectation: Every tensor leaf counts numel * element_size, however deep.
+        """
+        payload = {
+            "a": torch.zeros(8, dtype=torch.float32),
+            "b": {"c": torch.zeros(4, dtype=torch.bfloat16)},
+            "d": [torch.zeros(2, dtype=torch.float16)],
+        }
+        self.assertEqual(
+            _payload_bytes(payload),
+            8 * 4 + 4 * 2 + 2 * 2,
+            f"nested payload must sum every leaf, got={_payload_bytes(payload)}",
+        )
+
+    def test_meta_and_non_tensor_leaves_cost_nothing(self) -> None:
+        """Feature: Payload accounting. Description: A meta tensor, a plain value
+        and a DTensor-like wrapper. Expectation: Meta costs nothing, a plain value
+        costs nothing, and the wrapper counts its local tensor.
+        """
+
+        class _LocalWrapper:
+            """Stand-in for a DTensor: exposes to_local and nothing else."""
+
+            def __init__(self, tensor: Any) -> None:
+                self._tensor = tensor
+
+            def to_local(self) -> Any:
+                """Return the tensor this rank would write."""
+                return self._tensor
+
+        payload = {
+            "meta": torch.zeros(4, device="meta"),
+            "scalar": 3,
+            "wrapped": _LocalWrapper(torch.zeros(5, dtype=torch.float32)),
+        }
+        self.assertEqual(
+            _payload_bytes(payload),
+            5 * 4,
+            f"only the local tensor of the wrapper may count, got={_payload_bytes(payload)}",
+        )
+
+    def test_save_logs_the_split_and_reaches_the_storage_layer(self) -> None:
+        """Feature: Per-rank payload report. Description: Save a tensor payload.
+        Expectation: The split is logged once and the save still reaches DCP.
+        """
+        checkpointer = DistributedCheckpointer(extra_state_per_rank=False)
+        state = {
+            "model": {"weight": torch.zeros(8, dtype=torch.float32)},
+            "optimizer": {"state": {"exp_avg": torch.zeros(4, dtype=torch.bfloat16)}},
+        }
+        with tempfile.TemporaryDirectory() as save_dir, \
+                patch(f"{_CHECKPOINTER_MODULE}.dcp_save") as save, \
+                patch(f"{_CHECKPOINTER_MODULE}._barrier"), \
+                self.assertLogs(_CHECKPOINTER_MODULE, level="INFO") as logs:
+            checkpointer.save(save_dir, state, global_step=1, save_async=False)
+
+        save.assert_called_once()
+        split = [line for line in logs.output if "Checkpoint payload on rank" in line]
+        self.assertEqual(
+            len(split),
+            1,
+            f"a save must report its payload split exactly once, got={len(split)}",
+        )
 
 
 if __name__ == "__main__":

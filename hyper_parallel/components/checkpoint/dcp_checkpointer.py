@@ -367,6 +367,24 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
     return all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers)
 
 
+def _payload_bytes(value: Any) -> int:
+    """Return the on-disk bytes ``value`` contributes on this rank.
+
+    Kept at module level on purpose: a ``@staticmethod`` that recursed through
+    its own class name broke the moment the class was referred to by a name it
+    does not have, and that only shows up at save time. A plain function has no
+    such coupling.
+    """
+    if isinstance(value, dict):
+        return sum(_payload_bytes(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_payload_bytes(item) for item in value)
+    local = value.to_local() if hasattr(value, "to_local") else value
+    if isinstance(local, torch.Tensor) and local.device.type != "meta":
+        return local.numel() * local.element_size()
+    return 0
+
+
 class DistributedCheckpointer(CheckpointerBase):
     """Persist a training payload through ``hyper_parallel``'s DCP.
 
@@ -597,18 +615,6 @@ class DistributedCheckpointer(CheckpointerBase):
         _barrier()
         self._publish_latest(save_dir, step)
 
-    @staticmethod
-    def _payload_bytes(value: Any) -> int:
-        """Return the on-disk bytes ``value`` contributes on this rank."""
-        if isinstance(value, dict):
-            return sum(DCPCheckpointer._payload_bytes(item) for item in value.values())
-        if isinstance(value, (list, tuple)):
-            return sum(DCPCheckpointer._payload_bytes(item) for item in value)
-        local = value.to_local() if hasattr(value, "to_local") else value
-        if isinstance(local, torch.Tensor) and local.device.type != "meta":
-            return local.numel() * local.element_size()
-        return 0
-
     def _log_payload_size(self, payload: Dict[str, Any]) -> None:
         """Log what this rank persists, split into its model and optimizer halves.
 
@@ -620,8 +626,8 @@ class DistributedCheckpointer(CheckpointerBase):
         ``ll`` on the checkpoint directory.
         """
         gib = float(1024 ** 3)
-        model_bytes = self._payload_bytes(payload.get("model", {}))
-        optimizer_bytes = self._payload_bytes(payload.get("optimizer", {}))
+        model_bytes = _payload_bytes(payload.get("model", {}))
+        optimizer_bytes = _payload_bytes(payload.get("optimizer", {}))
         logger.info(
             "Checkpoint payload on rank %s: model=%.2f GiB, optimizer=%.2f GiB, "
             "total=%.2f GiB",
