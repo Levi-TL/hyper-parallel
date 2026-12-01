@@ -79,11 +79,15 @@ Logs and generated data are stored under `output/training_demo`.
 
 ## Fake backend: single-process logical-world runs
 
-`training.backend: fake` runs the **same YAML topology in one physical
-process**: kernels, allocator, weights, and data stay real, while collectives
-become local no-ops (no communicator is created). `HP_FAKE_WORLD_SIZE` pins
-the logical world size, and `HP_FAKE_RANK` (default 0) selects which logical
-rank the process stands for, so `HP_FAKE_RANK=3` exercises rank 3's shards.
+A `dry_run:` block with `level: 1` runs the **same YAML topology in one
+physical process**: kernels, allocator, weights, and data stay real, while
+collectives become local no-ops (no communicator is created). The block also
+selects `training.backend: fake`; setting a real backend explicitly is rejected
+as a conflict. `dry_run.world_size` declares the rank count the real run would
+use (default: `WORLD_SIZE`), and `dry_run.rank_id` (default: `RANK`) selects
+which global rank the process stands for, so `rank_id: 3` exercises rank 3's
+shards. Level 0 (fake compute as well) has no runner in this branch and is
+rejected at configuration time rather than silently running level 1.
 
 ```bash
 bash examples/training_demo/qwen3_moe/run_fake.sh /path/to/Qwen3-30B-A3B
@@ -95,15 +99,15 @@ bash examples/training_demo/qwen3_moe/run_fake.sh /path/to/Qwen3-30B-A3B
 allocator statistics. Use it to answer, before cluster access, whether a
 parallel configuration starts and how much memory logical rank 0 holds.
 
-`HP_FAKE_RANK` selects a **logical** rank and `HP_FAKE_DEVICE_ID` (default 0)
-selects the **card** the process occupies; the two are independent, because a
-single process owns a single card. `HP_FAKE_RANK=7 HP_FAKE_DEVICE_ID=3` runs
-rank 7's work (shards, mesh coordinate, checkpoint offsets) on card 3 only:
-`LOCAL_RANK` is set from the device id, never from the rank, so nothing binds
-`npu:7`. The device id indexes the *visible* list, so a narrowed
-`ASCEND_RT_VISIBLE_DEVICES` remaps it (`ASCEND_RT_VISIBLE_DEVICES=3` alone also
-works and makes card 3 device 0 of the process); an id outside that list fails
-at startup with the cause instead of silently landing on another card. Code
+`dry_run.rank_id` selects a **logical** rank; the **card** is whatever
+`LOCAL_RANK` names, and the two are independent because a single process owns a
+single card. `rank_id: 7` with `ASCEND_RT_VISIBLE_DEVICES=3` (and
+`LOCAL_RANK=0`) runs rank 7's work (shards, mesh coordinate, checkpoint
+offsets) on card 3 only, so nothing ever binds `npu:7`. There is no separate
+device knob: the visible list plus `LOCAL_RANK` already express it, and a second
+knob only creates states where the two disagree. An index outside the visible
+list fails at startup with the cause instead of silently landing on another
+card. Code
 that derives a device index from `dist.get_rank()` would open a context on
 another card instead - `npu-smi` then shows one small, allocation-free entry per
 such rank - which is why device resolution goes through the current device of
