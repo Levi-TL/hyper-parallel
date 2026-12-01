@@ -19,6 +19,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import Mock, patch
 from contextlib import ExitStack
@@ -514,6 +515,54 @@ class TestSaveImplStorageComm(unittest.TestCase):
             api_mod._save_impl({}, storage_writer=writer, use_storage_comm=True)
 
         self.assertIn("checkpoint_id", str(ctx.exception))
+
+
+class TestFakePlanCoverage(unittest.TestCase):
+    """Tests for the invariant that keeps a fake save from writing a fraction."""
+
+    @staticmethod
+    def _plan(*fqns: str) -> Any:
+        """Build a plan-shaped object holding one item per FQN."""
+        return SimpleNamespace(
+            items=[SimpleNamespace(index=SimpleNamespace(fqn=fqn)) for fqn in fqns]
+        )
+
+    def test_a_plan_holding_every_tensor_passes(self):
+        """
+        Feature: fake save plan coverage.
+        Description: The plan keeps every item the local plan holds, in another order.
+        Expectation: Accepted; the check compares multisets, not sequences.
+        """
+        local = self._plan("model.a", "model.b", "optimizer.a")
+        final = self._plan("optimizer.a", "model.a", "model.b")
+        api_mod._assert_fake_plan_covers_payload(local, final)
+
+    def test_a_plan_that_dropped_tensors_raises(self):
+        """
+        Feature: fake save plan coverage.
+        Description: Redundancy removal spread the items over the logical world size, so
+            this rank kept one item of three -- the shape a duplicated gather produces.
+        Expectation: RuntimeError naming the counts, instead of a file that saves cleanly
+            and cannot be loaded.
+        """
+        local = self._plan("model.a", "model.b", "optimizer.a")
+        final = self._plan("model.a")
+        with self.assertRaises(RuntimeError) as ctx:
+            api_mod._assert_fake_plan_covers_payload(local, final)
+        message = str(ctx.exception)
+        self.assertIn("1 of the 3", message)
+        self.assertIn("model.b", message)
+
+    def test_a_repeated_fqn_is_counted_per_item(self):
+        """
+        Feature: fake save plan coverage.
+        Description: Two chunks of the same FQN, one of them dropped.
+        Expectation: RuntimeError; a set-based check would have missed it.
+        """
+        local = self._plan("model.a", "model.a")
+        final = self._plan("model.a")
+        with self.assertRaises(RuntimeError):
+            api_mod._assert_fake_plan_covers_payload(local, final)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
     DistributedCheckpointer,
     _payload_bytes,
+    _payload_tensors,
 )
 
 _CHECKPOINTER_MODULE = "hyper_parallel.components.checkpoint.dcp_checkpointer"
@@ -301,6 +302,29 @@ class TestPayloadByteAccounting(unittest.TestCase):
             1,
             f"a save must report its payload split exactly once, got={len(split)}",
         )
+
+    def test_tensor_counts_travel_with_the_bytes(self) -> None:
+        """Feature: Payload accounting. Description: A payload whose model and
+        optimizer halves each hold tensors of different widths.
+        Expectation: Bytes and counts are reported per half, so two ranks that
+        write the same number of bytes but a different number of tensors can be
+        told apart from the log alone.
+        """
+        payload = {
+            "model": {"w0": torch.zeros(8, dtype=torch.bfloat16),
+                      "w1": torch.zeros(4, dtype=torch.float32)},
+            "optimizer": {"momentum": torch.zeros(8, dtype=torch.float32)},
+        }
+        self.assertEqual(
+            _payload_tensors(payload),
+            3,
+            f"every tensor leaf counts once, got={_payload_tensors(payload)}",
+        )
+        # Equal bytes, different counts: one fp32 leaf and two bf16 leaves both cost 16 bytes.
+        few = {"a": torch.zeros(4, dtype=torch.float32)}
+        many = {"b": torch.zeros(4, dtype=torch.bfloat16), "c": torch.zeros(4, dtype=torch.bfloat16)}
+        self.assertEqual(_payload_bytes(few), _payload_bytes(many))
+        self.assertNotEqual(_payload_tensors(few), _payload_tensors(many))
 
 
 if __name__ == "__main__":
