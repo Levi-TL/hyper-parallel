@@ -17,7 +17,7 @@
 "Global rank 0 owns this side effect" is the usual way to express "exactly one
 process does this": write configs, emit logs, build a dataset index, download a
 shared file. A fake run keeps that decision *and* is a single process, so when
-it stands for a non-zero logical rank (``HP_FAKE_RANK``) the rank test turns
+it stands for a non-zero logical rank (``dry_run.rank_id``) the rank test turns
 false and nobody performs the duty - no config on disk, no log output, no index.
 
 ``is_main_process`` names the decision instead of the rank, so the fake case can
@@ -30,7 +30,7 @@ import time by both ``hyper_parallel.data`` and ``hyper_parallel.trainer``, and
 would create an import cycle. It depends on nothing but torch.
 """
 
-__all__ = ["is_fake_backend_active", "is_main_process"]
+__all__ = ["is_fake_backend_active", "is_fake_comm", "is_main_process"]
 
 
 def is_fake_backend_active() -> bool:
@@ -51,6 +51,21 @@ def is_fake_backend_active() -> bool:
     except (RuntimeError, ValueError):
         # Some torch builds raise when the default group is not a real PG.
         return False
+
+
+def is_fake_comm() -> bool:
+    """Report whether collectives are simulated (the fake backend is bound).
+
+    This is the question "is communication fake", asked independently of "is
+    compute fake". A simulated run answers yes to this one at both levels:
+    level 0 also fakes compute, level 1 runs real kernels. Keeping the two
+    questions separate matters because most decisions only depend on the
+    communication side - the collective is a local no-op either way.
+
+    Returns:
+        True when the default PG exists and is the fake backend.
+    """
+    return is_fake_backend_active()
 
 
 def is_main_process() -> bool:

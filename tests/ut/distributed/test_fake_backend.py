@@ -23,12 +23,10 @@ import os
 import unittest
 
 from hyper_parallel.distributed.fake_backend import (
-    HP_FAKE_DEVICE_ID,
-    HP_FAKE_RANK,
-    HP_FAKE_WORLD_SIZE,
     ensure_fake_backend_supports_device,
     is_fake_backend_active,
-    resolve_fake_device_id,
+    resolve_fake_identity,
+    resolve_fake_local_device,
     setup_fake_single_process_environment,
     verify_fake_backend_bound,
 )
@@ -45,13 +43,12 @@ _SAVED_ENV_KEYS = ("WORLD_SIZE", "RANK", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PO
 
 
 class TestFakeEnvironment(unittest.TestCase):
-    """HP_FAKE_WORLD_SIZE env contract (no torch needed)."""
+    """Logical-world identity contract (no torch needed)."""
 
     def setUp(self):
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        os.environ.pop(HP_FAKE_WORLD_SIZE, None)
-        os.environ.pop(HP_FAKE_RANK, None)
-        os.environ.pop(HP_FAKE_DEVICE_ID, None)
+        for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
 
     def tearDown(self):
         for key, value in self._saved.items():
@@ -60,97 +57,82 @@ class TestFakeEnvironment(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    def test_injection_pins_single_process_and_logical_world(self):
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        world_size = setup_fake_single_process_environment()
+    def test_explicit_identity_is_written_to_the_environment(self):
+        world_size = setup_fake_single_process_environment(world_size=8, rank=5)
         self.assertEqual(world_size, 8)
         self.assertEqual(os.environ["WORLD_SIZE"], "8")
-        self.assertEqual(os.environ["RANK"], "0")
-        self.assertEqual(os.environ["LOCAL_RANK"], "0")
+        self.assertEqual(os.environ["RANK"], "5")
 
-    def test_injection_overrides_stale_launcher_env(self):
-        # A stale torchrun environment must not leak into the logical world.
-        os.environ[HP_FAKE_WORLD_SIZE] = "16"
+    def test_explicit_identity_overrides_stale_launcher_env(self):
         os.environ["WORLD_SIZE"] = "4"
         os.environ["RANK"] = "3"
-        world_size = setup_fake_single_process_environment()
+        world_size = setup_fake_single_process_environment(world_size=16, rank=9)
         self.assertEqual(world_size, 16)
         self.assertEqual(os.environ["WORLD_SIZE"], "16")
-        self.assertEqual(os.environ["RANK"], "0")
+        self.assertEqual(os.environ["RANK"], "9")
 
-    def test_without_injection_defaults_to_existing_world_size(self):
-        os.environ.pop("WORLD_SIZE", None)
+    def test_falls_back_to_launcher_environment(self):
         self.assertEqual(setup_fake_single_process_environment(), 1)
         os.environ["WORLD_SIZE"] = "4"
+        os.environ["RANK"] = "2"
         self.assertEqual(setup_fake_single_process_environment(), 4)
+        self.assertEqual(os.environ["RANK"], "2")
+
+    def test_single_process_can_stand_for_a_large_world(self):
+        # The reason world_size is a declared value: nothing in a one-process
+        # environment can infer 8096.
+        self.assertEqual(
+            setup_fake_single_process_environment(world_size=8096, rank=8095), 8096
+        )
+        self.assertEqual(os.environ["RANK"], "8095")
 
     def test_rejects_non_positive_world_size(self):
-        for bad in ("0", "-2"):
-            os.environ[HP_FAKE_WORLD_SIZE] = bad
+        for bad in (0, -2):
             with self.assertRaises(ValueError):
-                setup_fake_single_process_environment()
+                setup_fake_single_process_environment(world_size=bad, rank=0)
 
     def test_rejects_non_integer_world_size(self):
-        os.environ[HP_FAKE_WORLD_SIZE] = "eight"
         with self.assertRaises(ValueError):
-            setup_fake_single_process_environment()
+            setup_fake_single_process_environment(world_size="eight", rank=0)
 
-    def test_rank_injection_selects_logical_rank(self):
-        # The logical rank decides shard ownership and checkpoint offsets, so
-        # a fake run must be able to stand for any rank of the logical world.
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        os.environ[HP_FAKE_RANK] = "5"
-        os.environ["LOCAL_RANK"] = "3"
-        self.assertEqual(setup_fake_single_process_environment(), 8)
-        self.assertEqual(os.environ["RANK"], "5")
-        # One physical device per process: LOCAL_RANK must not follow the
-        # logical rank, or the process binds npu:5 on a smaller machine.
-        self.assertEqual(os.environ["LOCAL_RANK"], "0")
-
-    def test_rejects_rank_outside_logical_world(self):
-        os.environ[HP_FAKE_WORLD_SIZE] = "4"
-        for bad in ("4", "-1", "9"):
-            os.environ[HP_FAKE_RANK] = bad
+    def test_rejects_rank_outside_world(self):
+        for bad in (4, -1, 9):
             with self.assertRaises(ValueError):
-                setup_fake_single_process_environment()
-
-    def test_rejects_rank_without_world_size(self):
-        # A rank with no world size cannot be range-checked, so it is a
-        # configuration error rather than a silent fallback to rank 0.
-        os.environ.pop(HP_FAKE_WORLD_SIZE, None)
-        os.environ[HP_FAKE_RANK] = "3"
+                setup_fake_single_process_environment(world_size=4, rank=bad)
+        # A rank is never clamped to 0: the shard, mesh coordinate and
+        # checkpoint offsets would silently become rank 0's while the log
+        # claims otherwise.
         with self.assertRaises(ValueError):
-            setup_fake_single_process_environment()
+            resolve_fake_identity(world_size=4, rank=9)
 
-    def test_device_id_is_independent_of_logical_rank(self):
-        # Standing for rank 7 must not force card 7: one process, one card.
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        os.environ[HP_FAKE_RANK] = "7"
-        os.environ[HP_FAKE_DEVICE_ID] = "3"
-        setup_fake_single_process_environment()
+    def test_local_rank_is_not_derived_from_logical_rank(self):
+        # One process owns one card. Standing for rank 7 must not move the
+        # process to card 7, which may not exist.
+        os.environ["LOCAL_RANK"] = "3"
+        setup_fake_single_process_environment(world_size=8, rank=7)
         self.assertEqual(os.environ["RANK"], "7")
         self.assertEqual(os.environ["LOCAL_RANK"], "3")
+        self.assertEqual(resolve_fake_local_device(device_count=8), 3)
 
-    def test_device_id_defaults_to_zero(self):
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        os.environ[HP_FAKE_RANK] = "5"
-        setup_fake_single_process_environment()
-        self.assertEqual(os.environ["LOCAL_RANK"], "0")
-
-    def test_rejects_negative_or_non_integer_device_id(self):
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        for bad in ("-1", "three"):
-            os.environ[HP_FAKE_DEVICE_ID] = bad
-            with self.assertRaises(ValueError):
-                setup_fake_single_process_environment()
-
-    def test_rejects_device_id_outside_visible_devices(self):
-        # The id indexes the visible list, so a narrowed
-        # ASCEND_RT_VISIBLE_DEVICES makes card 3 unreachable.
-        os.environ[HP_FAKE_DEVICE_ID] = "3"
+    def test_local_device_rejects_out_of_range(self):
+        os.environ["LOCAL_RANK"] = "3"
         with self.assertRaises(ValueError):
-            resolve_fake_device_id(device_count=1)
-        self.assertEqual(resolve_fake_device_id(device_count=8), 3)
+            resolve_fake_local_device(device_count=1)
+        os.environ["LOCAL_RANK"] = "-1"
+        with self.assertRaises(ValueError):
+            resolve_fake_local_device()
+        os.environ["LOCAL_RANK"] = "three"
+        with self.assertRaises(ValueError):
+            resolve_fake_local_device()
+
+    def test_environment_variable_identity_contract_is_gone(self):
+        # Regression guard: identity is configuration now. If a HP_FAKE_* name
+        # comes back, the same fact has two sources and which one wins depends
+        # on import order.
+        import hyper_parallel.distributed.fake_backend as fake_backend
+
+        for name in ("HP_FAKE_WORLD_SIZE", "HP_FAKE_RANK", "HP_FAKE_DEVICE_ID"):
+            self.assertFalse(hasattr(fake_backend, name), name)
 
 
 @unittest.skipUnless(HAS_TORCH, "torch is not installed")
@@ -159,8 +141,7 @@ class TestFakeProcessGroup(unittest.TestCase):
 
     def setUp(self):
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        setup_fake_single_process_environment()
+        setup_fake_single_process_environment(world_size=8, rank=0)
 
     def tearDown(self):
         if dist.is_initialized():
@@ -224,8 +205,7 @@ class TestDeviceBinding(unittest.TestCase):
         fake_backend._PATCHED_DEVICES.discard(self.STANDIN)
         self._default_map = dict(dist.Backend.default_device_backend_map)
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        setup_fake_single_process_environment()
+        setup_fake_single_process_environment(world_size=8, rank=0)
 
     def tearDown(self):
         if dist.is_initialized():
@@ -329,8 +309,7 @@ class TestMirroredExpertTransport(unittest.TestCase):
 
     def setUp(self):
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        os.environ[HP_FAKE_WORLD_SIZE] = "8"
-        setup_fake_single_process_environment()
+        setup_fake_single_process_environment(world_size=8, rank=0)
         dist.init_process_group(backend="fake", rank=0, world_size=8)
         self._group = dist.new_group(ranks=[0, 1])
 
@@ -450,8 +429,7 @@ class TestFakeCheckpoint(unittest.TestCase):
         import tempfile
         self._tmp = tempfile.mkdtemp(prefix="hp_fake_ckpt_")
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        os.environ[HP_FAKE_WORLD_SIZE] = "1"
-        setup_fake_single_process_environment()
+        setup_fake_single_process_environment(world_size=1, rank=0)
         dist.init_process_group(backend="fake", rank=0, world_size=1)
 
     def tearDown(self):
