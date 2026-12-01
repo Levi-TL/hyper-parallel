@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import torch
 
 from hyper_parallel._ckpt_trace import ckpt_trace
+from hyper_parallel._mem_trace import mem_breakdown
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
@@ -446,12 +447,18 @@ class CheckpointerCallback(Callback):
                 checkpoint_state,
             )
 
+        # A save builds a state dict over every tensor it persists and hands it to
+        # DCP. Sampling either side of it separates "this step needs more memory"
+        # from "the last save is still holding some", which is the difference
+        # between a configuration that does not fit and a checkpoint that leaks.
+        mem_breakdown("save.begin", model=self.trainer.model, optimizer=self.trainer.optimizer)
         self.checkpointer.save(
             save_dir,
             checkpoint_state,
             global_step=state.global_step,
             save_async=save_async,
         )
+        mem_breakdown("save.end", model=self.trainer.model, optimizer=self.trainer.optimizer)
 
         # Bookkeeping reflects the dispatched step immediately, including in async
         # mode: otherwise on_epoch_end would queue the same step again while the
