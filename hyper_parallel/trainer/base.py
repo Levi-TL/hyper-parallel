@@ -49,6 +49,7 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerB
 from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
+from hyper_parallel._mem_trace import mem_breakdown, mem_trace
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
@@ -899,6 +900,7 @@ class BaseTrainer(Stateful, ABC):
         """
         for name, count in self.current_token_counts.items():
             self.step_token_counts[name] = self.step_token_counts.get(name, 0) + count.detach()
+        mem_trace("step.micro_begin", micro=len(micro_batch.get("input_ids", ())))
         channel_loss_callback = getattr(self, "channel_loss_callback", None)
         micro_step_context = (
             channel_loss_callback.micro_step_context(self.state, micro_batch)
@@ -970,12 +972,14 @@ class BaseTrainer(Stateful, ABC):
                 # the model output here avoids retaining large vocabulary logits
                 # until the whole backward pass finishes.
                 del outputs
+                mem_trace("step.forward_done")
                 if self.config.training.empty_cache_before_backward:
                     empty_cache()
 
                 # Backward pass
                 with self.model_bwd_context:
                     loss.backward()
+                mem_trace("step.backward_done")
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.
@@ -1125,11 +1129,15 @@ class BaseTrainer(Stateful, ABC):
     def step_optimizers_and_schedulers(self) -> None:
         """Step every optimizer and scheduler, then expose the final state."""
         optimizers = self.optimizer if isinstance(self.optimizer, list) else [self.optimizer]
+        mem_breakdown("optimizer.step_begin", model=self.model, optimizer=self.optimizer)
         for optimizer in optimizers:
             # Keep zeros_like dispatched so lazily created optimizer states retain DTensor metadata.
             with SkipDTensorDispatch(no_skip={torch.zeros_like}):
                 optimizer.step()
             optimizer.zero_grad()
+        # The first step is where AdamW allocates its moments and the fp32 main
+        # copy, so the split after it is the steady-state budget a real run has.
+        mem_breakdown("optimizer.step_end", model=self.model, optimizer=self.optimizer)
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
             moe_monitor.on_step_end()
