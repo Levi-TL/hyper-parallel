@@ -118,31 +118,45 @@ def get_local_rank_safe() -> int:
     return 0
 
 
-def initialize_distributed(backend: str = "nccl") -> Any:
+def initialize_distributed(backend: str = "nccl", dry_run: Any = None) -> Any:
     """Initialize torch.distributed process group.
 
     Calls dist.init_process_group if not already initialized.
     Falls back to gloo when the requested backend is unavailable (e.g. CPU).
     The "fake" backend runs one physical process with a logical world size
-    (``HP_FAKE_WORLD_SIZE``): compute stays real while collectives become
-    local no-ops. Its device is ``HP_FAKE_DEVICE_ID`` (default 0), not the
-    logical rank: one process owns one card.
+    (``dry_run.world_size``, or ``WORLD_SIZE`` when unset): compute stays real
+    while collectives become local no-ops. Its device is ``LOCAL_RANK``, not
+    the logical rank: one process owns one card.
+
+    Args:
+        backend: Requested backend name (``nccl`` is remapped to ``hccl`` on
+            NPU and to ``gloo`` on CPU).
+        dry_run: Optional ``DryRunConfig``. When given, its ``rank_id`` and
+            ``world_size`` pin the logical identity instead of the launcher
+            environment, which is what lets one process stand for, say, rank 3
+            of a 8096-rank world.
+
     Sets the current accelerator device before process group initialization.
     """
     device_type = get_device_type()
     is_fake_run = backend == "fake" and not dist.is_initialized()
     if is_fake_run:
         from hyper_parallel.distributed.fake_backend import (
-            HP_FAKE_RANK,
             ensure_fake_backend_supports_device,
-            resolve_fake_device_id,
+            resolve_fake_local_device,
             setup_fake_single_process_environment,
             verify_fake_backend_bound,
         )
 
-        logical_world_size = setup_fake_single_process_environment()
-        # setup_* wrote HP_FAKE_RANK into RANK, and the *device* index into
-        # LOCAL_RANK. Read the rank back from the env so both stay in sync.
+        # ``None`` on either field means "follow the launcher"; a written value
+        # is the escape hatch for a process count that differs from the
+        # simulated world. Both paths converge on the same env variables, so
+        # every downstream reader (including code that reads os.environ rather
+        # than dist) sees one consistent identity.
+        logical_world_size = setup_fake_single_process_environment(
+            world_size=getattr(dry_run, "world_size", None),
+            rank=getattr(dry_run, "rank_id", None),
+        )
         logical_rank = int(os.environ.get("RANK", 0))
         # The device is chosen independently of the logical rank. Validate it
         # against the visible list here, where the device module is known, so a
@@ -153,7 +167,7 @@ def initialize_distributed(backend: str = "nccl") -> Any:
             if device_type in ("cuda", "npu")
             else None
         )
-        local_rank = resolve_fake_device_id(device_count)
+        local_rank = resolve_fake_local_device(device_count)
     else:
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
 
@@ -193,8 +207,7 @@ def initialize_distributed(backend: str = "nccl") -> Any:
             if dist.get_rank() != logical_rank:
                 raise RuntimeError(
                     f"The fake process group reports rank {dist.get_rank()} "
-                    f"but logical rank {logical_rank} was requested "
-                    f"({HP_FAKE_RANK}={os.environ.get(HP_FAKE_RANK, '0')!r}). "
+                    f"but logical rank {logical_rank} was requested. "
                     "Check the torch fake-backend registration."
                 )
             if needs_device_binding:

@@ -352,11 +352,50 @@ class BaseTrainer(Stateful, ABC):
                 f"(got accelerator.pp_size={self.config.accelerator.pp_size}). "
                 "Pipeline-parallel questions need a real distributed run."
             )
-        initialize_distributed(backend=backend)
+        initialize_distributed(
+            backend=backend, dry_run=getattr(self.config, "dry_run", None)
+        )
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
+        dry_run = getattr(self.config, "dry_run", None)
+        if dry_run is not None:
+            actual_device = get_device_type()
+            if actual_device == "cpu":
+                # Level 1 keeps compute real, so a CPU run measures CPU work -
+                # useful as a smoke test, useless as a memory number.
+                logger.warning(
+                    "DRY RUN is running on CPU: compute is real but the "
+                    "memory figures describe host memory, not %s. Use this "
+                    "only to check that the recipe and topology build.",
+                    dry_run.target_device,
+                )
+            elif dry_run.target_device != actual_device:
+                # The reverse mismatch is not survivable: the run would claim
+                # to simulate npu while allocating on cuda (or the opposite),
+                # and every byte in the report would describe the wrong device.
+                raise ValueError(
+                    f"dry_run.target_device={dry_run.target_device!r} does not "
+                    f"match the device this process actually runs on "
+                    f"({actual_device!r}). Level 1 keeps compute real, so the "
+                    "target device must be the real one."
+                )
+            # Banner before any model work. Every artifact this process writes
+            # is a simulation of *one* rank, and somebody reading a log or a
+            # directory tree later has to be able to tell that from line one -
+            # not from the values behaving strangely.
+            logger.warning(
+                "DRY RUN level=%s | collectives: local no-ops | compute: real | "
+                "this process stands for global rank %s of %s on %s:%s | "
+                "memory figures are this rank's real allocator usage; "
+                "throughput and gradient values are NOT a real run's.",
+                dry_run.level,
+                self.global_rank,
+                self.world_size,
+                actual_device,
+                self.local_rank,
+            )
         if self.config.debug.check_dataset:
             enable_dataset_logging(self.config.debug.check_dataset)
 
