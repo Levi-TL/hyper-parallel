@@ -89,6 +89,50 @@ def _is_coordination_rank(rank: int) -> bool:
     return rank == 0 or is_fake_backend_active()
 
 
+def _gather_rank_payloads(
+    payload: Any,
+    *,
+    checkpoint_id: Optional[Path],
+    is_coordinator: bool,
+    world_size: int,
+    rank: int,
+    file_type: FileType,
+    use_storage_comm: bool,
+    use_collectives: bool,
+) -> list:
+    """Collect one payload per rank, or just this rank's on a fake run.
+
+    A fake run is one process that nevertheless reports the logical world size,
+    so every gather hands it back ``world_size`` copies of its own payload. In
+    planning that is not merely useless but wrong: redundancy removal spreads
+    each item over the plans and keeps roughly one ``world_size``-th of them on
+    this rank, so the file it writes holds a fraction of the tensors its
+    ``.metadata`` describes. Collapsing the gather to this rank's own payload is
+    also the honest description of what a fake run can produce: one rank's
+    shards, planned and stored as such.
+
+    Args:
+        payload: This rank's local plan, or its write results.
+        checkpoint_id: Checkpoint directory, for the storage-mediated exchange.
+        is_coordinator: Whether this process drives that exchange.
+        world_size: Logical world size.
+        rank: This process's logical rank.
+        file_type: Which exchange file the storage-mediated path uses.
+        use_storage_comm: Coordinate through the checkpoint directory instead of collectives.
+        use_collectives: Whether cross-rank coordination is enabled at all.
+
+    Returns:
+        list: One payload per rank, or a single-element list for a fake run.
+    """
+    if is_fake_backend_active():
+        return [payload]
+    if use_storage_comm:
+        return gather_all_results_from_storage(
+            checkpoint_id, is_coordinator, world_size, payload, file_type, rank
+        )
+    return all_gather_object(payload, world_size, use_collectives)
+
+
 @dcp_timer_decorator
 def _save_impl(
     state_dict: dict[str, Any],
@@ -161,13 +205,16 @@ def _save_impl(
         local_plan = storage_writer.optimize_local_plan(local_plan)
 
         #Gather all local plans and build global plan
-        all_local_plans = gather_all_results_from_storage(checkpoint_id,
-                                                          is_coordinator,
-                                                          world_size,
-                                                          local_plan,
-                                                          FileType.LOCAL_PLAN,
-                                                          rank) if use_storage_comm \
-            else all_gather_object(local_plan, world_size, use_collectives)
+        all_local_plans = _gather_rank_payloads(
+            local_plan,
+            checkpoint_id=checkpoint_id,
+            is_coordinator=is_coordinator,
+            world_size=world_size,
+            rank=rank,
+            file_type=FileType.LOCAL_PLAN,
+            use_storage_comm=use_storage_comm,
+            use_collectives=use_collectives,
+        )
         # build_global_plan returns this rank's plan only: every rank runs it over the same
         # gathered plans and writes just its own shards.
         central_plan, global_metadata = planner.build_global_plan(all_local_plans)
@@ -193,13 +240,16 @@ def _save_impl(
     write_results = storage_writer.execute_write(final_plan, planner)
 
     # Finalize checkpoint
-    all_write_results = gather_all_results_from_storage(checkpoint_id,
-                                                        is_coordinator,
-                                                        world_size,
-                                                        write_results,
-                                                        FileType.STORAGE_DATA,
-                                                        rank) if use_storage_comm \
-        else all_gather_object(write_results, world_size, use_collectives)
+    all_write_results = _gather_rank_payloads(
+        write_results,
+        checkpoint_id=checkpoint_id,
+        is_coordinator=is_coordinator,
+        world_size=world_size,
+        rank=rank,
+        file_type=FileType.STORAGE_DATA,
+        use_storage_comm=use_storage_comm,
+        use_collectives=use_collectives,
+    )
     storage_writer.finalize_checkpoint(metadata, all_write_results)
 
     return metadata
@@ -589,7 +639,20 @@ def load(
     # the global plan matches reads across ranks on that alone, so where they come from in
     # the checkpoint stays with the rank that will do them. This rank puts its own full plan
     # back over what it just sent itself, since that is the one it goes on to execute.
-    all_local_plans = all_gather_object(local_plan.identity(), world_size, use_collectives)
+    #
+    # A fake run gathers only its own identity back: with the logical world size it would
+    # otherwise treat its own read as one a peer also holds, and hand the read over to a
+    # rank that is not there.
+    all_local_plans = _gather_rank_payloads(
+        local_plan.identity(),
+        checkpoint_id=checkpoint_id,
+        is_coordinator=is_coordinator,
+        world_size=world_size,
+        rank=rank,
+        file_type=FileType.LOCAL_PLAN,
+        use_storage_comm=False,
+        use_collectives=use_collectives,
+    )
     all_local_plans[rank if len(all_local_plans) > 1 else 0] = local_plan
     # build_global_plan returns this rank's plan only: every rank runs it over the same
     # gathered plans and reads just its own shards.

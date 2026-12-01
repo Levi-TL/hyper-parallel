@@ -201,6 +201,79 @@ class TestApi(unittest.TestCase):
         mock_all_gather.assert_called_once()
         self.assertEqual(result, expected)
 
+    @patch("hyper_parallel.core.distributed_checkpoint.api.all_gather_object")
+    @patch("hyper_parallel.core.distributed_checkpoint.api.is_fake_backend_active", return_value=True)
+    def test_fake_run_gathers_only_its_own_payload(self, _mock_fake, mock_gather):
+        """
+        Feature: plan exchange on a fake run.
+        Description: A fake run standing for logical rank 7 of an 8 rank job gathers its plan.
+        Expectation: It gets back exactly its own payload and issues no collective. Eight
+            identical copies would make every item look redundant, and redundancy removal
+            spreads the items over ranks that are not there, so this rank would write a
+            fraction of the tensors its metadata describes.
+        """
+        payload = {"plan": 7}
+        result = api_mod._gather_rank_payloads(  # pylint: disable=protected-access
+            payload,
+            checkpoint_id=Path("/tmp/checkpoint"),
+            is_coordinator=True,
+            world_size=8,
+            rank=7,
+            file_type=api_mod.FileType.LOCAL_PLAN,
+            use_storage_comm=False,
+            use_collectives=True,
+        )
+        self.assertEqual(result, [payload])
+        mock_gather.assert_not_called()
+
+    @patch("hyper_parallel.core.distributed_checkpoint.api.all_gather_object", return_value=[1, 2])
+    @patch("hyper_parallel.core.distributed_checkpoint.api.is_fake_backend_active", return_value=False)
+    def test_real_run_still_exchanges_plans(self, _mock_fake, mock_gather):
+        """
+        Feature: plan exchange on a real run.
+        Description: use_collectives=True with an 8 rank job.
+        Expectation: The collective is used and its result is returned unchanged, so the
+            fake-run shortcut cannot leak into real runs.
+        """
+        self.assertEqual(
+            api_mod._gather_rank_payloads(  # pylint: disable=protected-access
+                {"plan": 7},
+                checkpoint_id=Path("/tmp/checkpoint"),
+                is_coordinator=False,
+                world_size=8,
+                rank=7,
+                file_type=api_mod.FileType.LOCAL_PLAN,
+                use_storage_comm=False,
+                use_collectives=True,
+            ),
+            [1, 2],
+        )
+        mock_gather.assert_called_once_with({"plan": 7}, 8, True)
+
+    @patch("hyper_parallel.core.distributed_checkpoint.api.gather_all_results_from_storage",
+           return_value=[{"plan": 0}])
+    @patch("hyper_parallel.core.distributed_checkpoint.api.is_fake_backend_active", return_value=False)
+    def test_storage_mediated_exchange_is_unchanged(self, _mock_fake, mock_gather):
+        """
+        Feature: plan exchange through the checkpoint directory.
+        Description: use_storage_comm=True on a real run.
+        Expectation: The storage exchange is used, not the collective one.
+        """
+        self.assertEqual(
+            api_mod._gather_rank_payloads(  # pylint: disable=protected-access
+                {"plan": 0},
+                checkpoint_id=Path("/tmp/checkpoint"),
+                is_coordinator=True,
+                world_size=8,
+                rank=0,
+                file_type=api_mod.FileType.STORAGE_DATA,
+                use_storage_comm=True,
+                use_collectives=True,
+            ),
+            [{"plan": 0}],
+        )
+        mock_gather.assert_called_once()
+
 
 class TestAsyncSaveStoragePreparation(unittest.TestCase):
     """Storage exchange cleanup belongs to DCP, including direct API callers."""
