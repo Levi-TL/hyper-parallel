@@ -18,6 +18,7 @@ import itertools
 import os
 import threading
 import multiprocessing as mp
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -133,6 +134,47 @@ def _gather_rank_payloads(
     return all_gather_object(payload, world_size, use_collectives)
 
 
+def _assert_fake_plan_covers_payload(local_plan: Any, final_plan: Any) -> None:
+    """Refuse a fake save whose plan dropped tensors this rank holds.
+
+    A fake run is the whole job: the one process holds its logical rank's shards
+    and no peer will write whatever the plan leaves out. The plan comes from
+    redundancy removal over the gathered plans, and on a fake run that gather used
+    to hand back ``world_size`` copies of this same plan. Removal read the copies
+    as "every rank holds this item", spread the items over the ``world_size``
+    plans by load, and kept roughly one ``world_size``-th of them here: the file
+    was written without complaint while its ``.metadata`` described every FQN, so
+    the checkpoint saved and could not be loaded. The visible trace was files of
+    near-equal bytes holding wildly different tensor counts -- the loads were
+    balanced, the tensors were not.
+
+    The gather is collapsed to this rank's own payload for a fake run now, so the
+    two must agree exactly. Checked anyway: a save that silently writes a fraction
+    of the tensors costs far more to find later than a save that refuses.
+
+    Args:
+        local_plan: This rank's plan, before the gathered plans are merged.
+        final_plan: The plan this rank is about to execute.
+
+    Raises:
+        RuntimeError: If the final plan carries fewer items than the local plan.
+    """
+    held = [item.index.fqn for item in local_plan.items]
+    planned = [item.index.fqn for item in final_plan.items]
+    if len(planned) >= len(held):
+        return
+    missing = Counter(held) - Counter(planned)
+    sample = ", ".join(sorted(missing)[:4])
+    raise RuntimeError(
+        f"Fake run: the save plan holds {len(planned)} of the {len(held)} tensors this "
+        f"rank's payload carries, so {len(held) - len(planned)} would be written by "
+        f"nobody (e.g. {sample}). One process is the whole job under the fake backend, "
+        "which means the gathered plans were not this rank's own -- check the gather "
+        "in _gather_rank_payloads. Refusing to write a checkpoint that saves without "
+        "complaint and cannot be loaded."
+    )
+
+
 @dcp_timer_decorator
 def _save_impl(
     state_dict: dict[str, Any],
@@ -222,6 +264,8 @@ def _save_impl(
 
         # Finalize and cache plan
         finalized_plan = planner.finalize_plan(central_plan)
+        if is_fake_backend_active():
+            _assert_fake_plan_covers_payload(local_plan, finalized_plan)
         # Add final plan and metadata to the cache
         if hasattr(planner, 'cache_result'):
             planner.cache_result(finalized_plan, global_metadata)

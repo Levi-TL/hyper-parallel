@@ -385,6 +385,26 @@ def _payload_bytes(value: Any) -> int:
     return 0
 
 
+def _payload_tensors(value: Any) -> int:
+    """Return how many tensors ``value`` contributes on this rank.
+
+    Counted next to the bytes because the two answer different questions. Bytes
+    say how much this rank writes; the count says *which* of the tensors it
+    writes. A file holding a fraction of the tensors and one holding all of them
+    at the wrong width can land on the same size -- a checkpoint split by load
+    across ranks looks near-equal in bytes while its tensor counts differ by
+    several times -- so only the count distinguishes the two failures.
+    """
+    if isinstance(value, dict):
+        return sum(_payload_tensors(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_payload_tensors(item) for item in value)
+    local = value.to_local() if hasattr(value, "to_local") else value
+    if isinstance(local, torch.Tensor) and local.device.type != "meta":
+        return 1
+    return 0
+
+
 class DistributedCheckpointer(CheckpointerBase):
     """Persist a training payload through ``hyper_parallel``'s DCP.
 
@@ -624,17 +644,24 @@ class DistributedCheckpointer(CheckpointerBase):
         its optimizer state, and a peer's copy is a placeholder. Reporting the
         split names which half made two ranks differ, instead of leaving it to
         ``ll`` on the checkpoint directory.
+
+        Tensor counts are logged with the bytes because equal bytes do not mean
+        equal content: a checkpoint split by load looks near-equal in size while
+        holding a different number of tensors on each rank.
         """
         gib = float(1024 ** 3)
         model_bytes = _payload_bytes(payload.get("model", {}))
         optimizer_bytes = _payload_bytes(payload.get("optimizer", {}))
         logger.info(
-            "Checkpoint payload on rank %s: model=%.2f GiB, optimizer=%.2f GiB, "
-            "total=%.2f GiB",
+            "Checkpoint payload on rank %s: model=%.2f GiB (%d tensors), "
+            "optimizer=%.2f GiB (%d tensors), total=%.2f GiB (%d tensors)",
             _get_rank(),
             model_bytes / gib,
+            _payload_tensors(payload.get("model", {})),
             optimizer_bytes / gib,
+            _payload_tensors(payload.get("optimizer", {})),
             (model_bytes + optimizer_bytes) / gib,
+            _payload_tensors(payload),
         )
 
     # ------------------------------------------------------------------
