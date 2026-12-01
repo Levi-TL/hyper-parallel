@@ -469,10 +469,44 @@ def replace_override_path(config: object, parts: list[str], value: object, *, pa
 
     child = getattr(config, name)
     if child is None:
+        # An ``Optional[Section]`` left unset by the YAML can still be
+        # addressed from the CLI when the section has a full default
+        # constructor (``dry_run`` is the motivating case: a recipe stays
+        # usable for real runs and ``--dry_run.level=1`` turns it into a
+        # simulation without editing the file). Anything whose defaults do not
+        # let it be constructed keeps the old "not selected by the YAML"
+        # error, because silently inventing a partially configured component
+        # is worse than refusing.
+        child = _instantiate_default_section(type(config), name)
+    if child is None:
         raise ConfigResolutionError(
             f"CLI.{full_path}", "component was not selected by the YAML"
         )
     return replace(config, **{name: replace_override_path(child, parts[1:], value, path=full_path)})
+
+
+def _instantiate_default_section(owner: type, name: str) -> object | None:
+    """Build a default instance of an unset ``Optional[dataclass]`` field.
+
+    Returns:
+        A default-constructed instance, or ``None`` when the field is not a
+        single-member optional dataclass with a usable default constructor.
+    """
+    annotation = get_type_hints(owner)[name]
+    if get_origin(annotation) is not Union:
+        return None
+    members = [member for member in get_args(annotation) if member is not _NONE_TYPE]
+    if len(members) != 1:
+        return None
+    member = members[0]
+    if not (isinstance(member, type) and is_dataclass(member)):
+        return None
+    try:
+        return member()
+    except TypeError:
+        # A required field means "no sensible default", so the caller keeps
+        # the explicit failure.
+        return None
 
 
 def _resolve_union(node: object, annotation: object, *, path: str) -> object:

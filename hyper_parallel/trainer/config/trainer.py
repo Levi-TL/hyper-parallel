@@ -38,6 +38,7 @@ from hyper_parallel.trainer.config.parallelism import (
 )
 from hyper_parallel.trainer.config.target import Target, _serialize_config_value
 from hyper_parallel.trainer.config.stress_detect import StressDetectConfig
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.training import (
     DebugConfig,
     MemoryConfig,
@@ -85,6 +86,10 @@ class TrainerConfig:
     debug: DebugConfig = field(default_factory=DebugConfig)
     model_integration: ModelIntegrationConfig = field(default_factory=ModelIntegrationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    dry_run: Optional[DryRunConfig] = None
+    """Simulation block. ``None`` means a real run; when present it forces
+    ``training.backend="fake"`` and pins the logical rank/world this process
+    stands for (see ``hyper_parallel.trainer.config.dry_run``)."""
     wandb: WandbConfig = field(default_factory=WandbConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
@@ -95,6 +100,22 @@ class TrainerConfig:
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""
         builtin_registry.validate_selections(self.ops)
+        if self.dry_run is not None:
+            # Asking for a dry run *is* asking for the fake backend: the block
+            # only describes which rank of which world this process is, and a
+            # real collective would immediately contradict it. "nccl" is the
+            # field default, i.e. indistinguishable from "not written", so it
+            # is upgraded silently; anything else was written on purpose and
+            # must not be overridden behind the user's back.
+            if self.training.backend == "nccl":
+                self.training.backend = "fake"
+            elif self.training.backend != "fake":
+                raise ValueError(
+                    "dry_run requires the fake backend, but "
+                    f"training.backend={self.training.backend!r} was set "
+                    "explicitly. Remove one of the two: dry_run already "
+                    "selects the fake backend."
+                )
         if (
             self.compile.enabled
             and not self.compile.selects_graph_compiler()
