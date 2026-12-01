@@ -14,28 +14,25 @@
 # limitations under the License.
 # ============================================================================
 
-# Single-process fake-backend run of the qwen3_moe demo.
+# Level-1 dry run (fake collectives + real compute) of the qwen3_moe demo.
 #
-# Compute (kernels, allocator, weights, data) is real; collectives are
-# local no-ops. HP_FAKE_WORLD_SIZE keeps the parallel configuration of the
-# YAML unchanged while one process stands for one logical rank of that world
-# (HP_FAKE_RANK, default 0), so a single device (or even CPU for a smoke run)
-# can exercise the full training step of an 8-rank topology.
+# Compute (kernels, allocator, weights, data) is real; collectives are local
+# no-ops. The YAML's parallel configuration stays unchanged while one process
+# stands for one logical rank of that world, so a single device (or even CPU
+# for a smoke run) can exercise the full training step of an 8-rank topology.
 #
 # Usage:
 #   ./run_fake.sh /path/to/Qwen3-30B-A3B [trainer overrides...]
 #
-# Environment:
-#   HP_FAKE_WORLD_SIZE  logical world size (default 8, matching the YAML
-#                       tp2 x cp2 x ep2 x dp2 topology)
-#   HP_FAKE_RANK        logical rank this process stands for (default 0, must
-#                       be < HP_FAKE_WORLD_SIZE). Shard ownership, mesh
-#                       coordinate and checkpoint offsets follow it.
-#   HP_FAKE_DEVICE_ID   card this process occupies (default 0), independent of
-#                       HP_FAKE_RANK: `HP_FAKE_RANK=7 HP_FAKE_DEVICE_ID=3`
-#                       simulates rank 7 while running on card 3 only. The id
-#                       indexes the visible list, so a narrowed
-#                       ASCEND_RT_VISIBLE_DEVICES remaps it.
+# Identity is configuration, not environment:
+#   DRY_WORLD_SIZE   rank count the real run would use (default 8, matching the
+#                    YAML's tp2 x cp2 x ep2 x dp2 topology)
+#   DRY_RANK_ID      global rank this process stands for (default 0, must be
+#                    < DRY_WORLD_SIZE). Shard ownership, mesh coordinate and
+#                    checkpoint offsets follow it.
+#   LOCAL_RANK       the card this process occupies, independent of the logical
+#                    rank: one process, one card. A narrowed
+#                    ASCEND_RT_VISIBLE_DEVICES remaps it.
 
 set -euo pipefail
 
@@ -68,27 +65,36 @@ if [[ ! -s "${DATA_ROOT}/parallel_online.jsonl" ]]; then
         --seq-length 128
 fi
 
-# --- fake-backend switches ---------------------------------------------------
-# 1. training.backend=fake         -> collectives become local no-ops
-# 2. HP_FAKE_WORLD_SIZE            -> logical world size (default 8)
-# 3. HP_FAKE_RANK                  -> logical rank this process stands for
+# --- dry-run switches --------------------------------------------------------
+# 1. dry_run.level=1               -> fake collectives, real compute; the block
+#    also selects training.backend=fake.
+# 2. dry_run.world_size            -> declared rank count (default 8)
+# 3. dry_run.rank_id               -> global rank this process stands for
 #    (default 0).
-# 4. HP_FAKE_DEVICE_ID             -> card this process occupies (default 0).
-#    Not derived from the logical rank: one process, one card.
+# 4. LOCAL_RANK                    -> the card this process occupies, not the
+#    logical rank: one process, one card.
 # 5. memory.enable / mem_info      -> allocator snapshot (pickle) + peak stats
 #    (per-step allocator accounting is real; NPU/HCCL resident memory is not
 #     included - see examples/training_demo/README.md, "fake backend" section)
+# 6. HP_COMM_TRACE=1               -> per-collective byte accounting, for
+#    diagnosing a simulated OOM that the real run does not hit.
 # -----------------------------------------------------------------------------
 
-HP_FAKE_WORLD_SIZE="${HP_FAKE_WORLD_SIZE:-8}" \
-HP_FAKE_RANK="${HP_FAKE_RANK:-0}" \
-HP_FAKE_DEVICE_ID="${HP_FAKE_DEVICE_ID:-0}" \
+# Simulation identity is configuration, not environment: the values below are
+# forwarded as dry_run.world_size / dry_run.rank_id. The old HP_FAKE_* names
+# are still accepted here as a fallback so existing invocations keep working,
+# but nothing in hyper_parallel reads them any more.
+DRY_WORLD_SIZE="${DRY_WORLD_SIZE:-${HP_FAKE_WORLD_SIZE:-8}}"
+DRY_RANK_ID="${DRY_RANK_ID:-${HP_FAKE_RANK:-0}}"
+
 python -m examples.training_demo.train_text \
     "${SCRIPT_DIR}/train_parallel_online.yaml" \
     --model.config_path="${MODEL_PATH}" \
     --dataset.model_assets.tokenizer.pretrained_model_name_or_path="${MODEL_PATH}" \
     --dataset.data_path="${DATA_ROOT}/parallel_online.jsonl" \
-    --training.backend=fake \
+    --dry_run.level=1 \
+    --dry_run.world_size="${DRY_WORLD_SIZE}" \
+    --dry_run.rank_id="${DRY_RANK_ID}" \
     --memory.enable=true \
     --memory.start_step=0 \
     --memory.end_step=1 \

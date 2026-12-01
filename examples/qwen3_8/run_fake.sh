@@ -14,35 +14,35 @@
 # limitations under the License.
 # ============================================================================
 
-# Single-process fake-backend run of the qwen3_8 (Qwen3.8-27B) online recipe.
+# Level-1 dry run (fake collectives + real compute) of the qwen3_8
+# (Qwen3.8-27B) online recipe.
 #
 # Compute (kernels, allocator, weights, data) is real; collectives are local
-# no-ops. HP_FAKE_WORLD_SIZE keeps the recipe's parallel configuration
-# (FSDP dp_shard=8 x cp=2 on 8 ranks) unchanged while one process stands for
-# one logical rank of that world (HP_FAKE_RANK, default 0), so a single device
-# exercises the full training step of the 8-rank topology.
+# no-ops. The recipe's parallel configuration (FSDP dp_shard=8 x cp=2 on 8
+# ranks) stays unchanged while one process stands for one logical rank of that
+# world, so a single device exercises the full training step of the 8-rank
+# topology.
 #
 # Usage:
 #   ./run_fake.sh /path/to/Qwen3.8-27B /path/to/decif-30k.jsonl [overrides...]
 #
-# Environment:
-#   HP_FAKE_WORLD_SIZE          logical world size (default 8, matching the
-#                               recipe's FSDP+CP topology)
-#   HP_FAKE_RANK                logical rank this process stands for (default
-#                               0, must be < HP_FAKE_WORLD_SIZE). Rank-local
-#                               shard ownership, mesh coordinate and
-#                               checkpoint offsets follow it, so
-#                               `HP_FAKE_RANK=3 ./run_fake.sh ...` exercises
-#                               rank 3's shards on the device it occupies.
-#   HP_FAKE_DEVICE_ID           card this process occupies (default 0), chosen
-#                               independently of HP_FAKE_RANK. The id indexes
-#                               the visible list, so it means "card 3" only
-#                               when card 3 is visible.
-#   ASCEND_RT_VISIBLE_DEVICES   passed through untouched: unset means all
-#                               cards are visible and HP_FAKE_DEVICE_ID picks
-#                               one; setting it to a single card (e.g. 3) makes
-#                               that card device 0 and the only card this
-#                               process can open
+# Identity is configuration, not environment:
+#   DRY_WORLD_SIZE   rank count the real run of this recipe would use
+#                    (default 8, matching the FSDP+CP topology). Written to
+#                    dry_run.world_size; note that this is a declared value -
+#                    a single process cannot infer 8 from its environment.
+#   DRY_RANK_ID      global rank this process stands for (default 0, must be
+#                    < DRY_WORLD_SIZE). Shard ownership, mesh coordinate and
+#                    checkpoint offsets follow it, so `DRY_RANK_ID=3
+#                    ./run_fake.sh ...` exercises rank 3's shards on whatever
+#                    card this process occupies.
+#   ASCEND_RT_VISIBLE_DEVICES
+#                    passed through untouched: narrowing it to one card (e.g.
+#                    0) plus LOCAL_RANK=0 is what pins the run to that card.
+#                    There is no separate device knob.
+#
+# Outputs are scoped per rank (outputs/.../rank_<id>/) so an external
+# scheduler can run several ranks against this one recipe without collisions.
 #
 # Typical overrides (recipe defaults are train_iters=100, save_steps=10):
 #   --training.train_iters=2 --checkpoint.save_steps=1   # short smoke run
@@ -83,40 +83,48 @@ fi
 cd "${PROJECT_ROOT}"
 mkdir -p "${OUTPUT_DIR}"
 
-# --- fake-backend switches ---------------------------------------------------
-# 1. training.backend=fake         -> collectives become local no-ops; the
-#    logical rank/world_size are passed explicitly to init_process_group (the
-#    fake backend skips env rendezvous, so env vars alone would yield -1/-1).
-# 2. HP_FAKE_WORLD_SIZE            -> logical world size (default 8).
-# 3. HP_FAKE_RANK                  -> logical rank this process stands for
+# --- dry-run switches --------------------------------------------------------
+# 1. dry_run.level=1               -> fake collectives, real compute. The block
+#    also forces training.backend=fake; a real backend in the same recipe is
+#    rejected instead of silently overridden.
+# 2. dry_run.world_size            -> declared rank count (default 8). Fed
+#    explicitly to init_process_group, because the fake backend skips env
+#    rendezvous and would otherwise create a -1/-1 world.
+# 3. dry_run.rank_id               -> global rank this process stands for
 #    (default 0).
-# 4. HP_FAKE_DEVICE_ID             -> card this process occupies (default 0),
-#    independent of the logical rank. LOCAL_RANK is set from it, never from
-#    HP_FAKE_RANK: one process owns one card. To keep the process from being
-#    able to touch any other card at all, narrow the visible list instead:
+# 4. LOCAL_RANK                    -> the card this process occupies, never the
+#    logical rank: one process owns one card. To keep the process from being
+#    able to touch any other card at all, narrow the visible list:
 #    ASCEND_RT_VISIBLE_DEVICES=3 makes card 3 device 0 of this process.
-#    The visible list is left to the caller/scheduler here; a device id
-#    outside it fails at startup with the cause.
 # 5. memory.enable / mem_info      -> allocator snapshot (pickle) + peak stats
 #    (per-step allocator accounting is real; NPU/HCCL resident memory and
 #     communication buffers are NOT included - expect that gap vs a real
 #     8-card run; see the README "fake backend" notes in
 #     examples/training_demo/README.md).
+# 6. HP_COMM_TRACE=1               -> per-collective byte accounting. Use it
+#    when a simulated run OOMs where the real run fits: it names the operator
+#    whose request scales with world_size.
 # -----------------------------------------------------------------------------
 export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-1800}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-1800}
 
-HP_FAKE_WORLD_SIZE="${HP_FAKE_WORLD_SIZE:-8}" \
-HP_FAKE_RANK="${HP_FAKE_RANK:-0}" \
-HP_FAKE_DEVICE_ID="${HP_FAKE_DEVICE_ID:-0}" \
-python3 -m scripts.train_lm \
+# Simulation identity is configuration, not environment: the values below are
+# forwarded as dry_run.world_size / dry_run.rank_id. The old HP_FAKE_* names
+# are still accepted here as a fallback so existing invocations keep working,
+# but nothing in hyper_parallel reads them any more.
+DRY_WORLD_SIZE="${DRY_WORLD_SIZE:-${HP_FAKE_WORLD_SIZE:-8}}"
+DRY_RANK_ID="${DRY_RANK_ID:-${HP_FAKE_RANK:-0}}"
+
+python3 -m hyper_parallel.tools.dryrun \
     "${PROJECT_ROOT}/hyper_parallel/models/qwen3_8/recipes/train_online.yaml" \
     --model.pretrained_model_name_or_path="${MODEL_PATH}" \
     --dataset.model_assets.tokenizer.pretrained_model_name_or_path="${MODEL_PATH}" \
     --dataset.model_assets.tokenizer.local_files_only=true \
     --dataset.data_path="${DATA_PATH}" \
-    --training.backend=fake \
+    --dry_run.level=1 \
+    --dry_run.world_size="${DRY_WORLD_SIZE}" \
+    --dry_run.rank_id="${DRY_RANK_ID}" \
     --memory.enable=true \
     --memory.start_step=0 \
     --memory.end_step=1 \

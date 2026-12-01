@@ -25,6 +25,15 @@ from hyper_parallel.trainer.text_trainer import TextTrainer
 def main() -> None:
     """Resolve configured components and execute language-model training."""
     config: TrainerConfig = parse_training_args()
+    if getattr(config, "dry_run", None) is not None:
+        # Same recipe, same command as a real run; the dry_run block (YAML or
+        # --dry_run.level=1) turns it into a simulation. Dispatching here keeps
+        # scripts/train_lm.py usable for both, instead of forcing users to
+        # remember a second entry point.
+        from hyper_parallel.tools.dryrun.level1 import run_level1
+
+        run_level1(config, sys.argv[2:])
+        return
     start_codegen_sidecar(config._yaml_path, sys.argv[2:])  # pylint: disable=protected-access
     trainer = TextTrainer(config)
     trainer.train()

@@ -14,6 +14,8 @@
 # ============================================================================
 """Run text training from a resolved Trainer YAML configuration."""
 
+import sys
+
 from hyper_parallel.trainer.config.parser import parse_training_args
 from hyper_parallel.trainer.config import TrainerConfig
 from hyper_parallel.trainer.text_trainer import TextTrainer
@@ -22,6 +24,13 @@ from hyper_parallel.trainer.text_trainer import TextTrainer
 def main() -> None:
     """Build Trainer components and execute the configured training loop."""
     config: TrainerConfig = parse_training_args()
+    if getattr(config, "dry_run", None) is not None:
+        # A dry_run block turns this into a simulation; the same entry point
+        # serves real and simulated runs so the demo scripts stay one file.
+        from hyper_parallel.tools.dryrun.level1 import run_level1
+
+        run_level1(config, sys.argv[2:])
+        return
     trainer = TextTrainer(config)
     trainer.train()
 
