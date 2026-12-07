@@ -109,6 +109,23 @@ class TestDryRunBackendCoupling(unittest.TestCase):
     def test_explicit_fake_backend_is_kept(self):
         self.assertEqual(self._config("fake").training.backend, "fake")
 
+    def test_fake_backend_without_a_dry_run_block_is_rejected(self):
+        # The fake backend exists to serve a dry run only. Set on its own, every
+        # process of the launch would run on fake collectives while none of them
+        # takes the dry-run path, so the two names for one mode could disagree.
+        from hyper_parallel.trainer.config.optimization import OptimizerConfig
+        from hyper_parallel.trainer.config.target import Target
+        from hyper_parallel.trainer.config.trainer import TrainerConfig
+        from hyper_parallel.trainer.config.training import TrainingConfig
+
+        with self.assertRaises(ValueError) as ctx:
+            TrainerConfig(
+                model=Target(lambda: None, target_path="test.model"),
+                optimizer=OptimizerConfig(),
+                training=TrainingConfig(backend="fake"),
+            )
+        self.assertIn("dry_run.rank_id", str(ctx.exception))
+
     def test_absent_block_leaves_a_real_run_alone(self):
         from hyper_parallel.trainer.config.optimization import OptimizerConfig
         from hyper_parallel.trainer.config.target import Target
@@ -124,32 +141,55 @@ class TestDryRunBackendCoupling(unittest.TestCase):
         self.assertEqual(config.training.backend, "nccl")
 
 
-class TestOptionalSectionOverride(unittest.TestCase):
-    """An unset ``Optional[dataclass]`` section can be created from the CLI."""
+@unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
+class TestDryRunCliOverride(unittest.TestCase):
+    """``--dry_run.rank_id=N`` turns a recipe without a dry_run block into a simulation."""
 
-    def test_cli_can_create_an_unset_section(self):
-        # This is what makes "same recipe for real and simulated runs" work:
-        # the YAML stays untouched and the CLI turns the run into a simulation.
-        from dataclasses import dataclass
-        from typing import Optional
+    def _config(self):
+        from hyper_parallel.trainer.config.optimization import OptimizerConfig
+        from hyper_parallel.trainer.config.target import Target
+        from hyper_parallel.trainer.config.trainer import TrainerConfig
+        from hyper_parallel.trainer.config.training import TrainingConfig
 
-        from hyper_parallel.trainer.config.resolver import replace_override_path
+        return TrainerConfig(
+            model=Target(lambda: None, target_path="test.model"),
+            optimizer=OptimizerConfig(),
+            training=TrainingConfig(backend="hccl"),
+        )
 
-        @dataclass
-        class _Section:
-            level: int = 1
+    def test_one_argument_turns_a_real_recipe_into_a_dry_run(self):
+        # The recipe file is not edited: the CLI creates the block, and the
+        # block selects the backend.
+        from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
 
-        @dataclass
-        class _Root:
-            section: Optional[_Section] = None
+        config = _apply_typed_overrides(self._config(), ["--dry_run.rank_id=3"])
+        self.assertEqual(config.dry_run.rank_id, 3)
+        self.assertEqual(config.training.backend, "fake")
 
-        updated = replace_override_path(_Root(), ["section", "level"], 0, path="")
-        self.assertIsNotNone(updated.section)
-        self.assertEqual(updated.section.level, 0)
+    def test_a_rank_of_none_still_fails(self):
+        # The block is attached in one step, so it never exists without its
+        # rank; the configuration's own rejection surfaces as a CLI error.
+        from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
+        from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 
-    def test_required_field_still_refuses_automatic_creation(self):
-        # A section with a required field has no sensible default; inventing a
-        # half-configured instance would move the failure somewhere far away.
+        with self.assertRaises(ConfigResolutionError) as ctx:
+            _apply_typed_overrides(self._config(), ["--dry_run.rank_id=null"])
+        self.assertIn("dry_run.rank_id", str(ctx.exception))
+
+    def test_an_unknown_dry_run_field_is_rejected(self):
+        from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
+        from hyper_parallel.trainer.config.resolver import ConfigResolutionError
+
+        with self.assertRaises(ConfigResolutionError):
+            _apply_typed_overrides(self._config(), ["--dry_run.level=1"])
+
+
+class TestUnsetSectionOverride(unittest.TestCase):
+    """Only ``dry_run`` may be created from the CLI; other unset sections still refuse."""
+
+    def test_an_unset_section_is_still_not_selected_by_the_yaml(self):
+        # The generic override path is the upstream one: addressing a section
+        # the recipe did not select is an error, not a silently constructed default.
         from dataclasses import dataclass
         from typing import Optional
 
@@ -159,15 +199,15 @@ class TestOptionalSectionOverride(unittest.TestCase):
         )
 
         @dataclass
-        class _Strict:
-            required: int
+        class _Section:
+            level: int = 1
 
         @dataclass
         class _Root:
-            section: Optional[_Strict] = None
+            section: Optional[_Section] = None
 
         with self.assertRaises(ConfigResolutionError):
-            replace_override_path(_Root(), ["section", "required"], 1, path="")
+            replace_override_path(_Root(), ["section", "level"], 0, path="")
 
 
 if __name__ == "__main__":

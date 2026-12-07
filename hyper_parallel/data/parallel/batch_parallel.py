@@ -39,6 +39,7 @@ import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.process_role import is_dry_run
 
 
 def _pad_batch_for_cp(batch: dict[str, Any], pad_len: int) -> dict[str, Any]:
@@ -307,15 +308,6 @@ class CPBatchSharder:
         return cp_batch
 
 
-def _is_fake_backend() -> bool:
-    """Report whether the default process group is the single-process fake one."""
-    # Imported lazily: process_role only needs torch, but the data layer is
-    # reached while hyper_parallel itself is still importing.
-    from hyper_parallel.process_role import is_fake_backend_active  # pylint: disable=C0415
-
-    return is_fake_backend_active()
-
-
 class TPBatchBroadcaster:
     """Broadcast CP-local batch fields within one TP group."""
 
@@ -353,19 +345,19 @@ class TPBatchBroadcaster:
             Local batch populated on every TP rank.
 
         Raises:
-            RuntimeError: A TP source rank is configured while the fake backend
-                is active. The broadcast is the only thing that carries the
-                batch itself, and fake collectives move no data, so a
-                non-source rank would train on uninitialized buffers.
+            RuntimeError: A TP source rank is configured on a dry run. The
+                broadcast is the only thing that carries the batch itself, and
+                the fake backend moves no data, so a non-source rank would train
+                on uninitialized buffers.
         """
-        tp_size = self.parallel_context.tp_world_size
-        if self.parallel_context.tp_source_rank is not None and tp_size > 1 and _is_fake_backend():
+        if self.parallel_context.tp_source_rank is not None \
+                and self.parallel_context.tp_world_size > 1 and is_dry_run():
             # Only a TP group with more than one rank ever broadcasts: at
             # tp_size == 1 the source rank already holds the batch, and the
             # local path below hands it on untouched. Raising there would fail a
-            # perfectly good TP=1 fake run (FSDP+CP recipes set tp_size: 1).
+            # perfectly good TP=1 dry run (FSDP+CP recipes set tp_size: 1).
             raise RuntimeError(
-                "The fake backend cannot broadcast the batch: this process stands "
+                "A dry run cannot broadcast the batch: this process stands "
                 "for one logical rank, but the batch is read only on TP rank "
                 f"{self.parallel_context.tp_source_rank}. Build the DataLoader "
                 "context with tp_source_rank=None so this process reads its own "
@@ -389,6 +381,7 @@ class TPBatchBroadcaster:
             parallel_batch = None
             local_cu_seq_lens = None
 
+        tp_size = self.parallel_context.tp_world_size
         if source_rank is None or tp_size <= 1:
             parallel_batch["cu_seq_lens"] = local_cu_seq_lens
             return parallel_batch

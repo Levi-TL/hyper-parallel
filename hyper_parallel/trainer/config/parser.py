@@ -27,6 +27,7 @@ from typing import Sequence
 
 import yaml
 
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.resolver import (
     ConfigResolutionError,
     replace_override_path,
@@ -94,6 +95,18 @@ def _apply_typed_overrides(
             selections = {**config_with_overrides.ops, parts[1]: parsed_value}
             try:
                 config_with_overrides = replace(config_with_overrides, ops=selections)
+            except ValueError as exc:
+                raise ConfigResolutionError(f"CLI.{dot_path}", str(exc)) from exc
+        elif parts[0] == "dry_run" and len(parts) > 1 and config_with_overrides.dry_run is None:
+            # ``--dry_run.rank_id=N`` on a recipe without a ``dry_run`` block: one
+            # recipe file serves real runs and simulated runs. The override is
+            # resolved against an empty block first and the block is attached in
+            # one step, so it never exists without its rank. Every other unset
+            # optional section keeps failing with "component was not selected
+            # by the YAML".
+            dry_run = replace_override_path(DryRunConfig(), parts[1:], parsed_value, path=dot_path)
+            try:
+                config_with_overrides = replace(config_with_overrides, dry_run=dry_run)
             except ValueError as exc:
                 raise ConfigResolutionError(f"CLI.{dot_path}", str(exc)) from exc
         else:

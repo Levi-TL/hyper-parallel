@@ -26,7 +26,7 @@ from hyper_parallel.distributed.fake_backend import (
     ensure_fake_backend_supports_device,
     verify_fake_backend_bound,
 )
-from hyper_parallel.process_role import is_fake_backend_active
+from hyper_parallel.process_role import is_dry_run
 
 try:
     import torch  # noqa: F401 pylint: disable=unused-import
@@ -69,7 +69,7 @@ class TestFakeProcessGroup(unittest.TestCase):
         dist.init_process_group(backend="fake", rank=5, world_size=8)
         self.assertEqual(dist.get_rank(), 5)
         self.assertEqual(dist.get_world_size(), 8)
-        self.assertTrue(is_fake_backend_active())
+        self.assertTrue(is_dry_run())
 
     def test_collectives_complete_without_communicator(self):
         dist.init_process_group(backend="fake", rank=0, world_size=8)

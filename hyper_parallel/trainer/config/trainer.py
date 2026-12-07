@@ -126,6 +126,16 @@ class TrainerConfig:
             # is the platform this runs on.
             if self.training.backend != "fake":
                 self.training.backend = "fake"
+        elif self.training.backend == "fake":
+            # The other half of the rule above. The fake backend exists to
+            # serve a dry run only: written by hand, every process of the launch
+            # would run on fake collectives while none of them takes the dry-run
+            # path (the entry points dispatch on the ``dry_run`` block).
+            raise ValueError(
+                "training.backend='fake' is selected by dry_run.rank_id and must "
+                "not be set on its own. Add --dry_run.rank_id=<rank> to simulate "
+                "one rank, or name a real backend (nccl, hccl or gloo)."
+            )
         if (
             self.compile.enabled
             and not self.compile.selects_graph_compiler()

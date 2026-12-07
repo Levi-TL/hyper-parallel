@@ -54,6 +54,12 @@ def mirrors_peers(group: Any) -> bool:
     Row counts then match a balanced EP run in expectation, so the allocator
     account keeps expert activations and exchange buffers of the right size.
     Values are the local rank's own and the loss is not meaningful.
+
+    Args:
+        group: Process group the exchange runs on.
+
+    Returns:
+        True when the group runs the fake backend (a dry run).
     """
     return dist.get_backend(group) == _FAKE_BACKEND
 

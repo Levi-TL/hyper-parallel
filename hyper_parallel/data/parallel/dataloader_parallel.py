@@ -25,6 +25,7 @@ import torch.distributed as dist
 
 from hyper_parallel.high_availability.group_registry import is_recovery_reboot
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.process_role import is_dry_run
 
 logger = get_dataset_logger(__name__)
 
@@ -32,15 +33,6 @@ logger = get_dataset_logger(__name__)
 def _always_build() -> bool:
     """Enable Dataset construction in a standalone process."""
     return True
-
-
-def _is_fake_backend() -> bool:
-    """Report whether the default process group is the single-process fake one."""
-    # Imported lazily: process_role only needs torch, but the data layer is
-    # reached while hyper_parallel itself is still importing.
-    from hyper_parallel.process_role import is_fake_backend_active  # pylint: disable=C0415
-
-    return is_fake_backend_active()
 
 
 def _no_barrier() -> None:
@@ -82,15 +74,21 @@ def _is_dataloader_rank(mesh_context: Any, source_rank: int) -> bool:
 
 
 def _is_global_cache_builder_rank(shared_storage: bool) -> bool:
-    """Select the process that writes shared Dataset caches first."""
+    """Select global rank zero as writer when Dataset caches are shared."""
     if not shared_storage:
         return True
 
-    # global rank zero, or the only process of a fake run standing for another
-    # logical rank: it takes rank 0's path so both runs build the same cache.
-    from hyper_parallel.process_role import is_main_process  # pylint: disable=C0415
+    if is_dry_run():
+        # The dry run is the only process of the job and may stand for any
+        # logical rank; it takes rank 0's path so both runs build the same cache.
+        return True
 
-    return is_main_process()
+    try:
+        global_rank = int(dist.get_rank())
+    except (RuntimeError, ValueError):
+        global_rank = 0
+    builds_shared_cache = global_rank == 0
+    return builds_shared_cache
 
 
 def create_dataloader_parallel_context(
@@ -108,8 +106,7 @@ def create_dataloader_parallel_context(
         data_index_cache: Whether every Dataset rank may consume an existing index cache.
         tp_source_rank: TP-local source rank, or ``None`` when the loader already
             distributes batches to all model ranks. It is set to ``None``
-            under the fake backend (one process cannot broadcast its own batch
-            to itself as a peer).
+            on a dry run (one process cannot broadcast its own batch as a peer).
         shared_storage: Whether Dataset index caches are visible to every process.
         barrier: Optional Dataset-specific long-wait synchronization callback.
 
@@ -133,7 +130,7 @@ def create_dataloader_parallel_context(
     tp_size = int(getattr(mesh_context, "tp_size", 1))
     if tp_source_rank is not None and not 0 <= tp_source_rank < tp_size:
         raise ValueError("tp_source_rank must be a rank within the TP group or None")
-    if tp_source_rank is not None and tp_size > 1 and _is_fake_backend():
+    if tp_source_rank is not None and tp_size > 1 and is_dry_run():
         # Native loading reads on one TP rank and broadcasts the batch out.
         # The fake backend never moves data, so a dry run standing for a
         # non-source TP rank would train on uninitialized buffers. One process
@@ -141,7 +138,7 @@ def create_dataloader_parallel_context(
         # rank read, which is what a non-source rank receives in a real run
         # anyway (same DP/CP coordinates, same shard, same order).
         logger.info(
-            "Fake backend: this process owns its DataLoader input; "
+            "Dry run: this process owns its DataLoader input; "
             "the TP batch broadcast (tp_source_rank=%d) is skipped.",
             tp_source_rank,
         )

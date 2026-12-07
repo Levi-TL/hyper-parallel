@@ -27,7 +27,7 @@ from typing import Any, Optional, Union
 
 import torch.distributed as dist
 
-from hyper_parallel.process_role import is_fake_backend_active
+from hyper_parallel.process_role import is_dry_run
 
 from hyper_parallel.core.distributed_checkpoint.async_persist import (
     AsyncSaveResponse,
@@ -76,7 +76,7 @@ _async_save_counter = itertools.count()
 def _is_coordination_rank(rank: int) -> bool:
     """Report whether this process is the job's checkpoint coordinator.
 
-    Global rank 0 normally is. A fake run is the only process of the job, so it
+    Global rank 0 normally is. A dry run is the only process of the job, so it
     has to take the duty even while standing for a non-zero logical rank: with
     ``use_collectives`` the coordinator is the only writer of ``.metadata``, and
     a checkpoint without that file cannot be planned or opened again.
@@ -87,7 +87,7 @@ def _is_coordination_rank(rank: int) -> bool:
     Returns:
         True when this process must run the coordinator half of the plan.
     """
-    return rank == 0 or is_fake_backend_active()
+    return rank == 0 or is_dry_run()
 
 
 def _gather_rank_payloads(
@@ -101,16 +101,17 @@ def _gather_rank_payloads(
     use_storage_comm: bool,
     use_collectives: bool,
 ) -> list:
-    """Collect one payload per rank, or just this rank's on a fake run.
+    """Collect one payload per rank, or just this rank's on a dry run.
 
-    A fake run is one process that nevertheless reports the logical world size,
+    A dry run is one process that nevertheless reports the logical world size,
     so every gather hands it back ``world_size`` copies of its own payload. In
     planning that is not merely useless but wrong: redundancy removal spreads
     each item over the plans and keeps roughly one ``world_size``-th of them on
     this rank, so the file it writes holds a fraction of the tensors its
     ``.metadata`` describes. Collapsing the gather to this rank's own payload is
-    also the honest description of what a fake run can produce: one rank's
-    shards, planned and stored as such.
+    also the honest description of what a dry run can produce: one rank's
+    shards, planned and stored as such. The real-run branch below is the
+    upstream exchange, unchanged.
 
     Args:
         payload: This rank's local plan, or its write results.
@@ -123,9 +124,9 @@ def _gather_rank_payloads(
         use_collectives: Whether cross-rank coordination is enabled at all.
 
     Returns:
-        list: One payload per rank, or a single-element list for a fake run.
+        list: One payload per rank, or a single-element list for a dry run.
     """
-    if is_fake_backend_active():
+    if is_dry_run():
         return [payload]
     if use_storage_comm:
         return gather_all_results_from_storage(
@@ -134,12 +135,12 @@ def _gather_rank_payloads(
     return all_gather_object(payload, world_size, use_collectives)
 
 
-def _assert_fake_plan_covers_payload(local_plan: Any, final_plan: Any) -> None:
-    """Refuse a fake save whose plan dropped tensors this rank holds.
+def _assert_dry_run_plan_covers_payload(local_plan: Any, final_plan: Any) -> None:
+    """Refuse a dry-run save whose plan dropped tensors this rank holds.
 
-    A fake run is the whole job: the one process holds its logical rank's shards
+    A dry run is the whole job: the one process holds its logical rank's shards
     and no peer will write whatever the plan leaves out. The plan comes from
-    redundancy removal over the gathered plans, and on a fake run that gather used
+    redundancy removal over the gathered plans, and on a dry run that gather used
     to hand back ``world_size`` copies of this same plan. Removal read the copies
     as "every rank holds this item", spread the items over the ``world_size``
     plans by load, and kept roughly one ``world_size``-th of them here: the file
@@ -148,7 +149,7 @@ def _assert_fake_plan_covers_payload(local_plan: Any, final_plan: Any) -> None:
     near-equal bytes holding wildly different tensor counts -- the loads were
     balanced, the tensors were not.
 
-    The gather is collapsed to this rank's own payload for a fake run now, so the
+    The gather is collapsed to this rank's own payload for a dry run now, so the
     two must agree exactly. Checked anyway: a save that silently writes a fraction
     of the tensors costs far more to find later than a save that refuses.
 
@@ -166,9 +167,9 @@ def _assert_fake_plan_covers_payload(local_plan: Any, final_plan: Any) -> None:
     missing = Counter(held) - Counter(planned)
     sample = ", ".join(sorted(missing)[:4])
     raise RuntimeError(
-        f"Fake run: the save plan holds {len(planned)} of the {len(held)} tensors this "
+        f"Dry run: the save plan holds {len(planned)} of the {len(held)} tensors this "
         f"rank's payload carries, so {len(held) - len(planned)} would be written by "
-        f"nobody (e.g. {sample}). One process is the whole job under the fake backend, "
+        f"nobody (e.g. {sample}). One process is the whole job on a dry run, "
         "which means the gathered plans were not this rank's own -- check the gather "
         "in _gather_rank_payloads. Refusing to write a checkpoint that saves without "
         "complaint and cannot be loaded."
@@ -264,8 +265,8 @@ def _save_impl(
 
         # Finalize and cache plan
         finalized_plan = planner.finalize_plan(central_plan)
-        if is_fake_backend_active():
-            _assert_fake_plan_covers_payload(local_plan, finalized_plan)
+        if is_dry_run():
+            _assert_dry_run_plan_covers_payload(local_plan, finalized_plan)
         # Add final plan and metadata to the cache
         if hasattr(planner, 'cache_result'):
             planner.cache_result(finalized_plan, global_metadata)
@@ -683,8 +684,7 @@ def load(
     # the global plan matches reads across ranks on that alone, so where they come from in
     # the checkpoint stays with the rank that will do them. This rank puts its own full plan
     # back over what it just sent itself, since that is the one it goes on to execute.
-    #
-    # A fake run gathers only its own identity back: with the logical world size it would
+    # A dry run gathers only its own identity back: with the logical world size it would
     # otherwise treat its own read as one a peer also holds, and hand the read over to a
     # rank that is not there.
     all_local_plans = _gather_rank_payloads(

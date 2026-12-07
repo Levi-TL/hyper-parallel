@@ -299,8 +299,8 @@ class TestPreparedArrow(unittest.TestCase):
 
         with (patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_rank", return_value=1),
               patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_world_size", return_value=2),
-              patch("hyper_parallel.data.indexed.indexed_data_config.is_fake_backend_active", return_value=True),
-              patch("hyper_parallel.process_role.is_fake_backend_active", return_value=True),
+              patch("hyper_parallel.data.indexed.indexed_data_config.is_dry_run", return_value=True),
+              patch("hyper_parallel.process_role.is_dry_run", return_value=True),
               patch("hyper_parallel.data.indexed.indexed_data_config.dist.all_gather_object") as mock_gather):
             paths = resolve_data_paths(str(self.root / "fake"), file_suffix=".arrow")
 

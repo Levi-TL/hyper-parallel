@@ -195,14 +195,14 @@ class TestDataLoaderParallelContext(unittest.TestCase):
                         self.assertEqual(model["custom_input"], 7)
                         runtime.batch_transport.assert_called_once()
 
-    def test_fake_backend_makes_every_rank_own_its_input(self):
-        """A fake run has no TP peer to receive the batch from, so it reads."""
+    def test_dry_run_makes_every_rank_own_its_input(self):
+        """A dry run has no TP peer to receive the batch from, so it reads."""
         mesh = SimpleNamespace(mesh_dim_names=())
         runtime = SimpleNamespace(device_mesh=mesh, tp_size=2, tp_rank=1, cp_size=2, cp_rank=1)
         with patch(
             "hyper_parallel.data.parallel.dataloader_parallel.dist.get_world_size", return_value=8,
         ), patch(
-            "hyper_parallel.data.parallel.dataloader_parallel._is_fake_backend", return_value=True,
+            "hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=True,
         ):
             context = create_dataloader_parallel_context(
                 runtime, tp_source_rank=0, shared_storage=False,
@@ -214,48 +214,59 @@ class TestDataLoaderParallelContext(unittest.TestCase):
         self.assertEqual(factory.call_count, 1)
         self.assertIs(dataset, factory.return_value)
 
-    def test_fake_backend_refuses_tp_batch_broadcast(self):
+    def test_dry_run_refuses_tp_batch_broadcast(self):
         """Fail loudly instead of training on uninitialized broadcast buffers."""
         context = DataLoaderParallelContext(tp_world_size=2, tp_group=object())
         broadcaster = TPBatchBroadcaster(context, "cpu")
         batch = {"input_ids": torch.arange(4).reshape(1, 4), "labels": torch.ones((1, 4))}
         with patch(
-            "hyper_parallel.data.parallel.batch_parallel._is_fake_backend", return_value=True,
+            "hyper_parallel.data.parallel.batch_parallel.is_dry_run", return_value=True,
         ), patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast") as broadcast:
             with self.assertRaises(RuntimeError):
                 broadcaster.broadcast(batch, torch.tensor([0, 4]))
             broadcast.assert_not_called()
 
-    def test_fake_backend_broadcast_passes_local_ownership_through(self):
+    def test_dry_run_broadcast_passes_local_ownership_through(self):
         """With tp_source_rank=None the same call becomes local-only."""
         context = DataLoaderParallelContext(tp_source_rank=None, tp_rank=1, tp_world_size=2)
         broadcaster = TPBatchBroadcaster(context, "cpu")
         batch = {"input_ids": torch.arange(4).reshape(1, 4), "labels": torch.ones((1, 4))}
         with patch(
-            "hyper_parallel.data.parallel.batch_parallel._is_fake_backend", return_value=True,
+            "hyper_parallel.data.parallel.batch_parallel.is_dry_run", return_value=True,
         ), patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast") as broadcast:
             result = broadcaster.broadcast(batch, torch.tensor([0, 4]))
             broadcast.assert_not_called()
         self.assertEqual(result["cu_seq_lens"].tolist(), [0, 4])
 
-    def test_fake_backend_allows_a_single_tp_rank_without_broadcast(self):
+    def test_dry_run_allows_a_single_tp_rank_without_broadcast(self):
         """tp_size=1 has no peer to receive the batch, so the guard must not fire."""
         context = DataLoaderParallelContext(tp_source_rank=0, tp_world_size=1)
         broadcaster = TPBatchBroadcaster(context, "cpu")
         batch = {"input_ids": torch.arange(4).reshape(1, 4), "labels": torch.ones((1, 4))}
         with patch(
-            "hyper_parallel.data.parallel.batch_parallel._is_fake_backend", return_value=True,
+            "hyper_parallel.data.parallel.batch_parallel.is_dry_run", return_value=True,
         ), patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast") as broadcast:
             result = broadcaster.broadcast(batch, torch.tensor([0, 4]))
             broadcast.assert_not_called()
         self.assertEqual(result["cu_seq_lens"].tolist(), [0, 4])
 
-    def test_fake_backend_builds_the_shared_cache_first(self):
-        """A fake run takes rank 0's cache path whatever its logical rank is."""
-        with patch("hyper_parallel.process_role.is_fake_backend_active", return_value=True):
+    def test_dry_run_builds_the_shared_cache_first(self):
+        """A dry run takes rank 0's cache path whatever its logical rank is."""
+        with patch("hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=True):
             self.assertTrue(_is_global_cache_builder_rank(shared_storage=True))
-        with patch("hyper_parallel.process_role.is_main_process", return_value=False):
+        # A real run keeps the upstream rule: global rank 0 alone builds first.
+        with patch(
+            "hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=False,
+        ), patch(
+            "hyper_parallel.data.parallel.dataloader_parallel.dist.get_rank", return_value=3,
+        ):
             self.assertFalse(_is_global_cache_builder_rank(shared_storage=True))
+        with patch(
+            "hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=False,
+        ), patch(
+            "hyper_parallel.data.parallel.dataloader_parallel.dist.get_rank", return_value=0,
+        ):
+            self.assertTrue(_is_global_cache_builder_rank(shared_storage=True))
 
     def test_native_source_still_broadcasts(self):
         """The native source sends shape, tokens, labels and global boundaries."""

@@ -42,7 +42,7 @@ from hyper_parallel.models.build_options import (
     get_torch_device,
 )
 from hyper_parallel.components.checkpoint.base import CheckpointerBase
-from hyper_parallel.process_role import is_fake_backend_active
+from hyper_parallel.process_role import is_dry_run
 from hyper_parallel.core.distributed_checkpoint import (
     StandardLoadPlanner,
     async_save as dcp_async_save,
@@ -609,15 +609,15 @@ class DistributedCheckpointer(CheckpointerBase):
         save_async: bool = False,
     ) -> None:
         """Write ``state`` into ``path``; see :meth:`CheckpointerBase.save`."""
-        if save_async and is_fake_backend_active():
+        if save_async and is_dry_run():
             # The persist child exchanges its plan and write results through one
             # file per rank of a world_size-rank job and waits up to 1800s for
-            # each. A fake run writes only its own, so the save would hang on
+            # each. A dry run writes only its own, so the save would hang on
             # peers that do not exist and surface as a file timeout.
             raise ValueError(
-                "The fake backend cannot save asynchronously: the persist child "
+                "A dry run cannot save asynchronously: the persist child "
                 f"waits for one plan file per rank (world_size={dist.get_world_size()}) "
-                "and a fake run writes only its own. Set checkpoint.is_async=false, "
+                "and a dry run writes only its own. Set checkpoint.is_async=false, "
                 "or run the save synchronously."
             )
         # Never let two saves overlap: they would compete for host memory and,

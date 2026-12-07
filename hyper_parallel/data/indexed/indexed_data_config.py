@@ -29,7 +29,7 @@ import torch.distributed as dist
 
 from hyper_parallel.high_availability.group_registry import is_recovery_enabled
 from hyper_parallel.data.dataset_logging import get_dataset_logger
-from hyper_parallel.process_role import is_fake_backend_active, is_main_process
+from hyper_parallel.process_role import is_dry_run
 
 logger = get_dataset_logger(__name__)
 
@@ -141,12 +141,13 @@ def _discover_indexed_paths(
     if not distributed_walk:
         return _walk_data_directories([current_path], file_suffix)
 
+    dry_run = is_dry_run()
     root_layout = None
     # The walker must exist even when this process stands for a non-zero
-    # logical rank: a fake run is the only process, and all_gather_object
-    # there returns this rank's own input, so a None layout would propagate
-    # to every slot and leave rank_zero_layout empty.
-    if rank == 0 or is_main_process():
+    # logical rank: a dry run is the only process, and all_gather_object there
+    # returns this rank's own input, so a None layout would propagate to every
+    # slot and leave rank_zero_layout empty.
+    if rank == 0 or dry_run:
         subdirectories = []
         top_files = []
         for name in os.listdir(current_path):
@@ -157,14 +158,14 @@ def _discover_indexed_paths(
                 top_files.append(os.path.splitext(path)[0] if file_suffix == ".bin" else path)
         root_layout = (subdirectories, top_files)
 
-    if is_fake_backend_active():
+    if dry_run:
         # all_gather_object returns this rank's own input in every slot on the
         # fake backend, so the gather below would keep only the shard this rank
         # walks and then append it ``world_size`` times: 1/world_size of the
         # data, duplicated. Walk every shard in rank order instead, which is
         # the list the real ``world_size`` ranks assemble between them.
         if root_layout is None:
-            raise ValueError("The fake run did not provide the indexed directory layout")
+            raise ValueError("The dry run did not provide the indexed directory layout")
         subdirectories, top_files = root_layout
         fake_paths = list(top_files)
         for shard_rank in range(world_size):
