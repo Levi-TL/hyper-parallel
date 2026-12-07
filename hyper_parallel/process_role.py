@@ -12,16 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Process-role decisions that must survive a fake single-process run.
+"""Process-role questions for a dry run.
 
-"Global rank 0 owns this side effect" is the usual way to express "exactly one
-process does this": write configs, emit logs, build a dataset index, download a
-shared file. A fake run keeps that decision *and* is a single process, so when
-it stands for a non-zero logical rank (``dry_run.rank_id``) the rank test turns
-false and nobody performs the duty - no config on disk, no log output, no index.
+A dry run is launched exactly like a real one; only the process the launcher
+started as rank ``dry_run.rank_id`` trains, with the ``fake`` backend. That
+process runs the real code path of its rank. Two questions come up in the real
+code path and are answered here:
 
-``is_main_process`` names the decision instead of the rank, so the fake case can
-answer "yes" without every call site knowing about the fake backend.
+* ``is_fake_backend_active`` - "are the collectives no-ops?". Code that would
+  otherwise wait for data that a no-op never delivers (a batch broadcast, an
+  object gather that returns this rank's own input in every slot, an all-to-all
+  that never writes its output) checks this and takes the dry-run branch.
+* ``is_main_process`` - "should this process do the work global rank 0 does for
+  every rank?". A rank-0 duty whose *product is input to the other ranks*
+  (build the shared dataset cache, download the shared index file, write the
+  checkpoint metadata) has to be done by the simulated rank too, or its own
+  path cannot complete. Rank-0 duties whose product nobody else reads (write
+  the config, print the rank-0 log lines) are left alone: the simulated rank
+  skips them exactly as the real rank N does.
 
 This module lives at the package root on purpose. The question is asked at
 import time by both ``hyper_parallel.data`` and ``hyper_parallel.trainer``, and
@@ -56,12 +64,6 @@ def is_fake_backend_active() -> bool:
 def is_fake_comm() -> bool:
     """Report whether collectives are simulated (the fake backend is bound).
 
-    This is the question "is communication fake", asked independently of "is
-    compute fake". A simulated run answers yes to this one at both levels:
-    level 0 also fakes compute, level 1 runs real kernels. Keeping the two
-    questions separate matters because most decisions only depend on the
-    communication side - the collective is a local no-op either way.
-
     Returns:
         True when the default PG exists and is the fake backend.
     """
@@ -69,15 +71,15 @@ def is_fake_comm() -> bool:
 
 
 def is_main_process() -> bool:
-    """Report whether this process owns the global side effects.
+    """Report whether this process must do the work global rank 0 does for all.
 
     True when distributed is not initialized, when this is global rank 0, or
     when the fake backend is active. The fake case is unconditional on purpose:
-    a fake run has exactly one process, so if it declined the duty no process
-    would perform it.
+    a dry run has exactly one training process, and where the real code waits
+    for rank 0's product, that process has to produce it itself.
 
     Returns:
-        bool: True if this process should write configs, logs and shared files.
+        bool: True if this process should perform rank 0's shared duties.
     """
     if is_fake_backend_active():
         return True

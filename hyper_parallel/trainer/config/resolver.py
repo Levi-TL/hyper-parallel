@@ -472,7 +472,7 @@ def replace_override_path(config: object, parts: list[str], value: object, *, pa
         # An ``Optional[Section]`` left unset by the YAML can still be
         # addressed from the CLI when the section has a full default
         # constructor (``dry_run`` is the motivating case: a recipe stays
-        # usable for real runs and ``--dry_run.level=1`` turns it into a
+        # usable for real runs and ``--dry_run.rank_id=3`` turns it into a
         # simulation without editing the file). Anything whose defaults do not
         # let it be constructed keeps the old "not selected by the YAML"
         # error, because silently inventing a partially configured component

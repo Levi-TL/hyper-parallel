@@ -49,11 +49,9 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerB
 from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
-from hyper_parallel._mem_trace import mem_breakdown, mem_trace
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
-from hyper_parallel.process_role import is_main_process
 from hyper_parallel.trainer.config import (
     OptimizerSwapConfig,
     TrainerConfig,
@@ -352,48 +350,24 @@ class BaseTrainer(Stateful, ABC):
                 f"(got accelerator.pp_size={self.config.accelerator.pp_size}). "
                 "Pipeline-parallel questions need a real distributed run."
             )
-        initialize_distributed(
-            backend=backend, dry_run=getattr(self.config, "dry_run", None)
-        )
+        initialize_distributed(backend=backend)
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
-        dry_run = getattr(self.config, "dry_run", None)
-        if dry_run is not None:
-            actual_device = get_device_type()
-            if actual_device == "cpu":
-                # Level 1 keeps compute real, so a CPU run measures CPU work -
-                # useful as a smoke test, useless as a memory number.
-                logger.warning(
-                    "DRY RUN is running on CPU: compute is real but the "
-                    "memory figures describe host memory, not %s. Use this "
-                    "only to check that the recipe and topology build.",
-                    dry_run.target_device,
-                )
-            elif dry_run.target_device != actual_device:
-                # The reverse mismatch is not survivable: the run would claim
-                # to simulate npu while allocating on cuda (or the opposite),
-                # and every byte in the report would describe the wrong device.
-                raise ValueError(
-                    f"dry_run.target_device={dry_run.target_device!r} does not "
-                    f"match the device this process actually runs on "
-                    f"({actual_device!r}). Level 1 keeps compute real, so the "
-                    "target device must be the real one."
-                )
-            # Banner before any model work. Every artifact this process writes
-            # is a simulation of *one* rank, and somebody reading a log or a
-            # directory tree later has to be able to tell that from line one -
-            # not from the values behaving strangely.
+        if getattr(self.config, "dry_run", None) is not None:
+            # Banner before any model work: everything this process writes is
+            # the work of one simulated rank, and a reader of the log has to be
+            # able to tell that from the first lines rather than from values
+            # that behave strangely.
             logger.warning(
-                "DRY RUN level=%s | collectives: local no-ops | compute: real | "
-                "this process stands for global rank %s of %s on %s:%s | "
+                "DRY RUN | collectives: local no-ops | compute: real | this "
+                "process runs the code path of global rank %s of %s on %s:%s | "
                 "memory figures are this rank's real allocator usage; "
                 "throughput and gradient values are NOT a real run's.",
-                dry_run.level,
                 self.global_rank,
                 self.world_size,
-                actual_device,
+                get_device_type(),
                 self.local_rank,
             )
         if self.config.debug.check_dataset:
@@ -402,7 +376,7 @@ class BaseTrainer(Stateful, ABC):
         if self.config.training.seed is None:
             self.config.training.seed = self.default_seed
 
-        if is_main_process():
+        if self.global_rank == 0:
             logger.info(
                 "Trainer config:\n%s",
                 json.dumps(self.config.to_dict(), indent=2),
@@ -434,10 +408,8 @@ class BaseTrainer(Stateful, ABC):
         if self.local_rank == 0:
             enable_third_party_logging()
 
-        # Save arguments. A fake run stands for one logical rank but is the
-        # only process, so it must still write the config even when that
-        # logical rank is not 0.
-        if is_main_process():
+        # Save arguments
+        if self.global_rank == 0:
             save_configs(self.config, self.config.checkpoint.checkpoint_dir)
 
     def _build_model(self) -> None:
@@ -463,7 +435,7 @@ class BaseTrainer(Stateful, ABC):
             fp32_main_params=self.config.optimizer.fp32_main_params,
         )
         self.model_config = self.model.config
-        if is_main_process():
+        if self.global_rank == 0:
             logger.info(
                 "Model config:\n%s",
                 json.dumps(self.model.config.to_dict(), indent=2),
@@ -820,7 +792,7 @@ class BaseTrainer(Stateful, ABC):
             # Some operators only run on pipeline stages or modality ranks other than rank zero.
             reports = [()] * world_size
             dist.all_gather_object(reports, local_usage)
-        if is_main_process():
+        if get_global_rank_safe() == 0:
             usage = sorted({entry for report in reports for entry in report})
             if usage:
                 rows = [("Op", "Variant", "Backend"), *usage]
@@ -939,7 +911,6 @@ class BaseTrainer(Stateful, ABC):
         """
         for name, count in self.current_token_counts.items():
             self.step_token_counts[name] = self.step_token_counts.get(name, 0) + count.detach()
-        mem_trace("step.micro_begin", micro=len(micro_batch.get("input_ids", ())))
         channel_loss_callback = getattr(self, "channel_loss_callback", None)
         micro_step_context = (
             channel_loss_callback.micro_step_context(self.state, micro_batch)
@@ -1011,14 +982,12 @@ class BaseTrainer(Stateful, ABC):
                 # the model output here avoids retaining large vocabulary logits
                 # until the whole backward pass finishes.
                 del outputs
-                mem_trace("step.forward_done")
                 if self.config.training.empty_cache_before_backward:
                     empty_cache()
 
                 # Backward pass
                 with self.model_bwd_context:
                     loss.backward()
-                mem_trace("step.backward_done")
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.
@@ -1168,15 +1137,11 @@ class BaseTrainer(Stateful, ABC):
     def step_optimizers_and_schedulers(self) -> None:
         """Step every optimizer and scheduler, then expose the final state."""
         optimizers = self.optimizer if isinstance(self.optimizer, list) else [self.optimizer]
-        mem_breakdown("optimizer.step_begin", model=self.model, optimizer=self.optimizer)
         for optimizer in optimizers:
             # Keep zeros_like dispatched so lazily created optimizer states retain DTensor metadata.
             with SkipDTensorDispatch(no_skip={torch.zeros_like}):
                 optimizer.step()
             optimizer.zero_grad()
-        # The first step is where AdamW allocates its moments and the fp32 main
-        # copy, so the split after it is the steady-state budget a real run has.
-        mem_breakdown("optimizer.step_end", model=self.model, optimizer=self.optimizer)
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
             moe_monitor.on_step_end()

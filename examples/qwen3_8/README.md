@@ -19,29 +19,6 @@ GDN 融合算子。三份训练 YAML 通过 `plan_overrides[*].replace.implement
 
 三份配置均通过 `scripts.train_lm` 启动。
 
-## 单进程 fake 档（仿真跑测）
-
-[`run_fake.sh`](run_fake.sh) 以 `dry_run.level=1`（假通信 + 真计算）跑
-`train_online.yaml`：计算（kernel、allocator、权重、数据）真实执行，集合通信为本地
-空操作。仿真身份由配置给出而非环境变量：`dry_run.world_size`（默认 8）声明真实跑测
-所需的 rank 数，`dry_run.rank_id`（默认 0）指定本次代表哪个全局 rank，recipe 的并行
-配置一字不改：
-
-```bash
-./run_fake.sh /path/to/Qwen3.8-27B /path/to/decif-30k.jsonl     --training.train_iters=2 --checkpoint.save_steps=1   # 短冒烟
-```
-
-产物按 rank 隔离（`outputs/qwen3_8/fake_run/rank_<id>/`），外部调度并行跑多个
-rank 时互不覆盖；仿真专属信息（level、口径、rank/world）写在同目录的
-`simulation_meta.json`。
-
-`--memory.enable=true` 输出 allocator 显存快照与峰值统计（存于对应 rank 目录下的
-`memory_snapshot`）。`HP_COMM_TRACE=1` 打开逐集合通信的字节记账，用于定位"仿真
-OOM 而真实跑测不 OOM"这类问题的算子来源。**边界**：能证明 recipe 在逻辑 8-rank
-拓扑下拉起、rank-local 显存为真实 allocator 实测、DCP checkpoint 可单进程保存；
-不能证明 loss 等价、吞吐、通信重叠或 SPMD 数值正确性（HCCL 常驻显存与通信 buffer
-也不在账上）——这些须升级到真实 8 卡跑测。
-
 ## 1. 实测环境与安装
 
 硬件：8 卡 Ascend 910B3。

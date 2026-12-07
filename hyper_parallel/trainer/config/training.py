@@ -33,10 +33,11 @@ class TrainingConfig:
     micro_batch_size: int = 1
 
     backend: Literal["nccl", "hccl", "gloo", "fake"] = "nccl"
-    """Distributed backend. "fake" runs a single process with a logical world
-    size (``dry_run.world_size``, or ``WORLD_SIZE`` when unset): compute is
-    real, collectives are no-ops, and pp_size must be 1. Prefer selecting it
-    through the ``dry_run`` block, which also pins the logical rank."""
+    """Distributed backend. "fake" replaces collectives with local no-ops
+    while compute stays real; the world size is ``WORLD_SIZE`` and pp_size must
+    be 1. There is no need to write it next to ``dry_run``: enabling the block
+    upgrades whatever real backend the recipe names (``hccl`` on Ascend,
+    ``nccl``/``gloo`` elsewhere) to "fake" in place."""
     max_grad_norm: float = 1.0
     init_device: Literal["meta", "cpu", "cuda", "npu"] = "meta"
     loss_aggregation: Literal["token_weighted", "rank_average"] = "token_weighted"

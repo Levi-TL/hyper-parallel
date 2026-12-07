@@ -24,12 +24,9 @@ import unittest
 
 from hyper_parallel.distributed.fake_backend import (
     ensure_fake_backend_supports_device,
-    is_fake_backend_active,
-    resolve_fake_identity,
-    resolve_fake_local_device,
-    setup_fake_single_process_environment,
     verify_fake_backend_bound,
 )
+from hyper_parallel.process_role import is_fake_backend_active
 
 try:
     import torch  # noqa: F401 pylint: disable=unused-import
@@ -42,106 +39,12 @@ except ImportError:
 _SAVED_ENV_KEYS = ("WORLD_SIZE", "RANK", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT")
 
 
-class TestFakeEnvironment(unittest.TestCase):
-    """Logical-world identity contract (no torch needed)."""
-
-    def setUp(self):
-        self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
-            os.environ.pop(key, None)
-
-    def tearDown(self):
-        for key, value in self._saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-    def test_explicit_identity_is_written_to_the_environment(self):
-        world_size = setup_fake_single_process_environment(world_size=8, rank=5)
-        self.assertEqual(world_size, 8)
-        self.assertEqual(os.environ["WORLD_SIZE"], "8")
-        self.assertEqual(os.environ["RANK"], "5")
-
-    def test_explicit_identity_overrides_stale_launcher_env(self):
-        os.environ["WORLD_SIZE"] = "4"
-        os.environ["RANK"] = "3"
-        world_size = setup_fake_single_process_environment(world_size=16, rank=9)
-        self.assertEqual(world_size, 16)
-        self.assertEqual(os.environ["WORLD_SIZE"], "16")
-        self.assertEqual(os.environ["RANK"], "9")
-
-    def test_falls_back_to_launcher_environment(self):
-        self.assertEqual(setup_fake_single_process_environment(), 1)
-        os.environ["WORLD_SIZE"] = "4"
-        os.environ["RANK"] = "2"
-        self.assertEqual(setup_fake_single_process_environment(), 4)
-        self.assertEqual(os.environ["RANK"], "2")
-
-    def test_single_process_can_stand_for_a_large_world(self):
-        # The reason world_size is a declared value: nothing in a one-process
-        # environment can infer 8096.
-        self.assertEqual(
-            setup_fake_single_process_environment(world_size=8096, rank=8095), 8096
-        )
-        self.assertEqual(os.environ["RANK"], "8095")
-
-    def test_rejects_non_positive_world_size(self):
-        for bad in (0, -2):
-            with self.assertRaises(ValueError):
-                setup_fake_single_process_environment(world_size=bad, rank=0)
-
-    def test_rejects_non_integer_world_size(self):
-        with self.assertRaises(ValueError):
-            setup_fake_single_process_environment(world_size="eight", rank=0)
-
-    def test_rejects_rank_outside_world(self):
-        for bad in (4, -1, 9):
-            with self.assertRaises(ValueError):
-                setup_fake_single_process_environment(world_size=4, rank=bad)
-        # A rank is never clamped to 0: the shard, mesh coordinate and
-        # checkpoint offsets would silently become rank 0's while the log
-        # claims otherwise.
-        with self.assertRaises(ValueError):
-            resolve_fake_identity(world_size=4, rank=9)
-
-    def test_local_rank_is_not_derived_from_logical_rank(self):
-        # One process owns one card. Standing for rank 7 must not move the
-        # process to card 7, which may not exist.
-        os.environ["LOCAL_RANK"] = "3"
-        setup_fake_single_process_environment(world_size=8, rank=7)
-        self.assertEqual(os.environ["RANK"], "7")
-        self.assertEqual(os.environ["LOCAL_RANK"], "3")
-        self.assertEqual(resolve_fake_local_device(device_count=8), 3)
-
-    def test_local_device_rejects_out_of_range(self):
-        os.environ["LOCAL_RANK"] = "3"
-        with self.assertRaises(ValueError):
-            resolve_fake_local_device(device_count=1)
-        os.environ["LOCAL_RANK"] = "-1"
-        with self.assertRaises(ValueError):
-            resolve_fake_local_device()
-        os.environ["LOCAL_RANK"] = "three"
-        with self.assertRaises(ValueError):
-            resolve_fake_local_device()
-
-    def test_environment_variable_identity_contract_is_gone(self):
-        # Regression guard: identity is configuration now. If a HP_FAKE_* name
-        # comes back, the same fact has two sources and which one wins depends
-        # on import order.
-        import hyper_parallel.distributed.fake_backend as fake_backend
-
-        for name in ("HP_FAKE_WORLD_SIZE", "HP_FAKE_RANK", "HP_FAKE_DEVICE_ID"):
-            self.assertFalse(hasattr(fake_backend, name), name)
-
-
-@unittest.skipUnless(HAS_TORCH, "torch is not installed")
 class TestFakeProcessGroup(unittest.TestCase):
-    """Fake PG behaviour with an injected logical world size."""
+    """Fake PG behaviour with rank and world size passed explicitly."""
 
     def setUp(self):
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        setup_fake_single_process_environment(world_size=8, rank=0)
+        os.environ["WORLD_SIZE"] = "8"
 
     def tearDown(self):
         if dist.is_initialized():
@@ -205,7 +108,7 @@ class TestDeviceBinding(unittest.TestCase):
         fake_backend._PATCHED_DEVICES.discard(self.STANDIN)
         self._default_map = dict(dist.Backend.default_device_backend_map)
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        setup_fake_single_process_environment(world_size=8, rank=0)
+        os.environ["WORLD_SIZE"] = "8"
 
     def tearDown(self):
         if dist.is_initialized():
@@ -309,7 +212,7 @@ class TestMirroredExpertTransport(unittest.TestCase):
 
     def setUp(self):
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        setup_fake_single_process_environment(world_size=8, rank=0)
+        os.environ["WORLD_SIZE"] = "8"
         dist.init_process_group(backend="fake", rank=0, world_size=8)
         self._group = dist.new_group(ranks=[0, 1])
 
@@ -429,7 +332,7 @@ class TestFakeCheckpoint(unittest.TestCase):
         import tempfile
         self._tmp = tempfile.mkdtemp(prefix="hp_fake_ckpt_")
         self._saved = {key: os.environ.get(key) for key in _SAVED_ENV_KEYS}
-        setup_fake_single_process_environment(world_size=1, rank=0)
+        os.environ["WORLD_SIZE"] = "1"
         dist.init_process_group(backend="fake", rank=0, world_size=1)
 
     def tearDown(self):

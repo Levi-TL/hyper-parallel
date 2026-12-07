@@ -12,24 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Dry-run (simulation) entry points.
+"""Dry-run (simulation) runner.
 
-One command, one configuration block, one level switch::
+One command, one added argument::
 
-    torchrun --nproc_per_node=1 -m hyper_parallel.tools.dryrun recipe.yaml
+    torchrun --nnodes=32 --nproc-per-node=8 -m scripts.train_lm recipe.yaml \
+        --dry_run.rank_id=32
 
-with ``dry_run.level`` selecting the fidelity. Level 1 (fake collectives, real
-compute) is implemented here. Level 0 (fake collectives *and* fake compute)
-needs the operator-level runner and its FakeTensor kernels; it is deliberately
-absent rather than half-implemented, so selecting it fails at configuration
-time instead of quietly behaving like level 1.
+That is the real launch with one argument appended. The training entry points
+(``scripts/train_lm.py`` and the examples) hand a resolved ``dry_run`` block to
+:func:`run_dry_run`, which lets the one process whose launcher rank equals
+``rank_id`` train with fake collectives and real compute; every other process of
+the launch exits before a process group is built.
 
-What is shared by both levels is everything that is not "does a kernel run":
-the process-group construction, the mesh and shard layout, the trainer loop,
-callbacks, the optimizer, and the artifact/metadata conventions. That is why
-this package stays thin - it assembles, it does not re-implement training.
+The package assembles, it does not re-implement training: process-group
+construction, mesh and shard layout, the trainer loop, callbacks and the
+optimizer are the real ones.
 """
 
-from hyper_parallel.tools.dryrun.level1 import run_level1
+from hyper_parallel.tools.dryrun.runner import run_dry_run
 
-__all__ = ["run_level1"]
+__all__ = ["run_dry_run"]

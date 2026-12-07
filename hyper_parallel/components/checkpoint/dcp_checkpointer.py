@@ -31,7 +31,6 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel import SkipDTensorDispatch
-from hyper_parallel._ckpt_trace import ckpt_trace
 from hyper_parallel.components.optim.mixed_precision_optimizer import (
     FP32_MAIN_PARAM_STATE_KEY,
     MIXED_PRECISION_OPTIMIZER_STATE_KEY,
@@ -43,7 +42,7 @@ from hyper_parallel.models.build_options import (
     get_torch_device,
 )
 from hyper_parallel.components.checkpoint.base import CheckpointerBase
-from hyper_parallel.process_role import is_fake_backend_active, is_main_process
+from hyper_parallel.process_role import is_fake_backend_active
 from hyper_parallel.core.distributed_checkpoint import (
     StandardLoadPlanner,
     async_save as dcp_async_save,
@@ -367,44 +366,6 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
     return all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers)
 
 
-def _payload_bytes(value: Any) -> int:
-    """Return the on-disk bytes ``value`` contributes on this rank.
-
-    Kept at module level on purpose: a ``@staticmethod`` that recursed through
-    its own class name broke the moment the class was referred to by a name it
-    does not have, and that only shows up at save time. A plain function has no
-    such coupling.
-    """
-    if isinstance(value, dict):
-        return sum(_payload_bytes(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return sum(_payload_bytes(item) for item in value)
-    local = value.to_local() if hasattr(value, "to_local") else value
-    if isinstance(local, torch.Tensor) and local.device.type != "meta":
-        return local.numel() * local.element_size()
-    return 0
-
-
-def _payload_tensors(value: Any) -> int:
-    """Return how many tensors ``value`` contributes on this rank.
-
-    Counted next to the bytes because the two answer different questions. Bytes
-    say how much this rank writes; the count says *which* of the tensors it
-    writes. A file holding a fraction of the tensors and one holding all of them
-    at the wrong width can land on the same size -- a checkpoint split by load
-    across ranks looks near-equal in bytes while its tensor counts differ by
-    several times -- so only the count distinguishes the two failures.
-    """
-    if isinstance(value, dict):
-        return sum(_payload_tensors(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return sum(_payload_tensors(item) for item in value)
-    local = value.to_local() if hasattr(value, "to_local") else value
-    if isinstance(local, torch.Tensor) and local.device.type != "meta":
-        return 1
-    return 0
-
-
 class DistributedCheckpointer(CheckpointerBase):
     """Persist a training payload through ``hyper_parallel``'s DCP.
 
@@ -615,7 +576,7 @@ class DistributedCheckpointer(CheckpointerBase):
         coordinator --- its success already implies every rank's shards and the
         shared ``.metadata`` have landed.
         """
-        if is_main_process():
+        if _get_rank() == 0:
             self._write_latest_pointer(os.path.dirname(save_dir), step)
 
         logger.info(
@@ -634,35 +595,6 @@ class DistributedCheckpointer(CheckpointerBase):
         """
         _barrier()
         self._publish_latest(save_dir, step)
-
-    def _log_payload_size(self, payload: Dict[str, Any]) -> None:
-        """Log what this rank persists, split into its model and optimizer halves.
-
-        Per-rank checkpoint files are not comparable by size alone: each rank
-        writes its own shards of both halves, and the two are not symmetric across
-        ranks by construction --- only the owner of a replicated parameter keeps
-        its optimizer state, and a peer's copy is a placeholder. Reporting the
-        split names which half made two ranks differ, instead of leaving it to
-        ``ll`` on the checkpoint directory.
-
-        Tensor counts are logged with the bytes because equal bytes do not mean
-        equal content: a checkpoint split by load looks near-equal in size while
-        holding a different number of tensors on each rank.
-        """
-        gib = float(1024 ** 3)
-        model_bytes = _payload_bytes(payload.get("model", {}))
-        optimizer_bytes = _payload_bytes(payload.get("optimizer", {}))
-        logger.info(
-            "Checkpoint payload on rank %s: model=%.2f GiB (%d tensors), "
-            "optimizer=%.2f GiB (%d tensors), total=%.2f GiB (%d tensors)",
-            _get_rank(),
-            model_bytes / gib,
-            _payload_tensors(payload.get("model", {})),
-            optimizer_bytes / gib,
-            _payload_tensors(payload.get("optimizer", {})),
-            (model_bytes + optimizer_bytes) / gib,
-            _payload_tensors(payload),
-        )
 
     # ------------------------------------------------------------------
     # Save
@@ -691,32 +623,25 @@ class DistributedCheckpointer(CheckpointerBase):
         # Never let two saves overlap: they would compete for host memory and,
         # in async mode, race on the checkpoint directory.
         self.maybe_wait_for_async_save()
-        ckpt_trace("save.begin", path=path, step=global_step, async_=save_async)
 
         payload = dict(state)
         extra_state = payload.pop("extra_state", None)
 
         if extra_state is not None and self.extra_state_per_rank:
             os.makedirs(os.path.join(path, _EXTRA_STATE_DIR), exist_ok=True)
-            ckpt_trace("save.pre_barrier", path=path)
             _barrier()
-            ckpt_trace("save.post_barrier", path=path)
             # Written before the shards so that every persisted model/optimizer
             # payload is already backed by the progress state to resume from it.
             torch.save(extra_state, self._extra_state_path(path, _get_rank()))
-            ckpt_trace("save.extra_state_written", path=path)
         else:
             os.makedirs(path, exist_ok=True)
-            ckpt_trace("save.pre_barrier", path=path)
             _barrier()
-            ckpt_trace("save.post_barrier", path=path)
             if extra_state is not None:
                 payload["extra_state"] = extra_state
 
         # Free residual training-step allocations before DCP allocates its
         # collective buffers for the gather pass.
         _empty_cache()
-        self._log_payload_size(payload)
 
         if save_async:
             # Publishing from the persist callback, rather than from the next
@@ -731,17 +656,13 @@ class DistributedCheckpointer(CheckpointerBase):
             )
             logger.info("Async DCP save dispatched: %s", path)
         else:
-            ckpt_trace("save.dcp_begin", path=path)
             dcp_save(payload, checkpoint_id=path)
-            ckpt_trace("save.dcp_done", path=path)
             logger.info("Sync DCP save completed: %s", path)
 
         _empty_cache()
 
         if not save_async:
-            ckpt_trace("save.finalize_begin", path=path)
             self._finalize_checkpoint(path, global_step)
-            ckpt_trace("save.finalize_done", path=path)
 
     # ------------------------------------------------------------------
     # Load

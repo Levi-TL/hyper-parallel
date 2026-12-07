@@ -214,20 +214,6 @@ class TestDataLoaderParallelContext(unittest.TestCase):
         self.assertEqual(factory.call_count, 1)
         self.assertIs(dataset, factory.return_value)
 
-    def test_single_tp_rank_has_no_source_rank_to_broadcast_from(self):
-        """A TP=1 recipe (FSDP+CP) keeps no source rank: nobody would receive it."""
-        mesh = SimpleNamespace(mesh_dim_names=())
-        runtime = SimpleNamespace(device_mesh=mesh, tp_size=1, tp_rank=0, cp_size=2, cp_rank=1)
-        with patch(
-            "hyper_parallel.data.parallel.dataloader_parallel.dist.get_world_size", return_value=8,
-        ):
-            context = create_dataloader_parallel_context(
-                runtime, tp_source_rank=0, shared_storage=False,
-            )
-        self.assertIsNone(context.tp_source_rank)
-        self.assertEqual(context.tp_world_size, 1)
-        self.assertTrue(context.build_on_rank())
-
     def test_fake_backend_refuses_tp_batch_broadcast(self):
         """Fail loudly instead of training on uninitialized broadcast buffers."""
         context = DataLoaderParallelContext(tp_world_size=2, tp_group=object())

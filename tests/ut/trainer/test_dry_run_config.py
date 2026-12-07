@@ -14,97 +14,62 @@
 # ============================================================================
 """Configuration-level contract of the dry_run block (no torch required).
 
-These cases pin the decisions that are cheapest to get wrong later: which
-levels exist, which identity combinations are impossible, and how the block
+These cases pin the decisions that are cheapest to get wrong later: what the
+block may contain, which identities are impossible, and how the block
 interacts with ``training.backend``. They are deliberately torch-free so they
 run on any machine.
 """
 
 import unittest
 
-from hyper_parallel.trainer.config.dry_run import (
-    DryRunConfig,
-    DryRunSnapshotConfig,
-)
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 
 import importlib.util
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
-class TestDryRunConfigLevels(unittest.TestCase):
-    """Level selection is a closed set and level 0 has no runner yet."""
-
-    def test_defaults_to_level_one(self):
-        config = DryRunConfig()
-        self.assertEqual(config.level, 1)
-        self.assertIsNone(config.rank_id)
-        self.assertIsNone(config.world_size)
-
-    def test_level_zero_fails_instead_of_running_level_one(self):
-        # The whole point: a user who asks for fake compute must not silently
-        # get real compute, because the resulting memory numbers would look
-        # authoritative while measuring something else.
-        with self.assertRaises(ValueError) as ctx:
-            DryRunConfig(level=0)
-        self.assertIn("level=0", str(ctx.exception))
-        self.assertIn("not", str(ctx.exception))
-
-    def test_unknown_level_is_rejected(self):
-        for level in (2, -1, 99):
-            with self.assertRaises(ValueError):
-                DryRunConfig(level=level)
-
-
 class TestDryRunConfigIdentity(unittest.TestCase):
-    """A rank outside the declared world cannot be simulated."""
+    """The block names one rank; it carries no topology and no other knob."""
 
-    def test_accepts_a_rank_inside_a_large_world(self):
-        config = DryRunConfig(rank_id=8095, world_size=8096)
-        self.assertEqual((config.rank_id, config.world_size), (8095, 8096))
+    def test_rank_can_be_pinned(self):
+        self.assertEqual(DryRunConfig(rank_id=8095).rank_id, 8095)
 
-    def test_rejects_rank_at_or_beyond_world_size(self):
-        with self.assertRaises(ValueError):
-            DryRunConfig(rank_id=8, world_size=8)
-        with self.assertRaises(ValueError):
-            DryRunConfig(rank_id=9, world_size=8)
+    def test_rank_is_the_switch_not_a_default(self):
+        # ``None`` is the unset state that keeps a launch real; the switch is
+        # flipped by writing the rank, on the CLI or in the recipe.
+        self.assertIsNone(DryRunConfig().rank_id)
+        self.assertEqual(DryRunConfig(rank_id=32).rank_id, 32)
 
-    def test_rejects_negative_rank_and_non_positive_world(self):
+    def test_rejects_negative_rank(self):
         with self.assertRaises(ValueError):
             DryRunConfig(rank_id=-1)
-        with self.assertRaises(ValueError):
-            DryRunConfig(world_size=0)
 
-    def test_rank_without_world_size_is_allowed(self):
-        # The world size may come from the launcher; the range check then
-        # happens at resolve time, where the value is finally known.
-        self.assertEqual(DryRunConfig(rank_id=3).rank_id, 3)
+    def test_rank_id_is_the_only_field(self):
+        # One field is the whole contract: set it and the launch is a
+        # simulation of that rank. Extra knobs here would each need a
+        # branch in the real code path.
+        from dataclasses import fields
 
+        self.assertEqual([f.name for f in fields(DryRunConfig)], ["rank_id"])
 
-class TestDryRunSnapshotConfig(unittest.TestCase):
-    """Snapshot settings stay inside the documented range."""
+    def test_world_size_is_not_a_config_field(self):
+        # The world size has exactly one source: ``WORLD_SIZE``, written by the
+        # launcher. A field here would let the recipe and the process list
+        # disagree about the topology, and the resulting shard arithmetic would
+        # silently describe a world that is not running.
+        from dataclasses import fields
 
-    def test_defaults(self):
-        snapshot = DryRunSnapshotConfig()
-        self.assertEqual(snapshot.path, "outputs/dry_run")
-        self.assertEqual(snapshot.stack_depth, 64)
-
-    def test_bounds(self):
-        self.assertEqual(DryRunSnapshotConfig(stack_depth=0).stack_depth, 0)
-        self.assertEqual(DryRunSnapshotConfig(stack_depth=256).stack_depth, 256)
-        for bad in (-1, 257):
-            with self.assertRaises(ValueError):
-                DryRunSnapshotConfig(stack_depth=bad)
-
-    def test_none_path_disables_artifacts(self):
-        self.assertIsNone(DryRunSnapshotConfig(path=None).path)
+        self.assertNotIn("world_size", {f.name for f in fields(DryRunConfig)})
+        with self.assertRaises(TypeError):
+            DryRunConfig(world_size=8096)
 
 
 @unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
 class TestDryRunBackendCoupling(unittest.TestCase):
-    """``dry_run`` selects the fake backend; a real backend is a conflict."""
+    """``dry_run.rank_id`` selects the fake backend; real backends are upgraded."""
 
-    def _config(self, backend):
+    def _config(self, backend, rank_id=0):
         from dataclasses import replace
 
         from hyper_parallel.trainer.config.dry_run import DryRunConfig
@@ -118,20 +83,31 @@ class TestDryRunBackendCoupling(unittest.TestCase):
             optimizer=OptimizerConfig(),
             training=TrainingConfig(backend=backend),
         )
-        return replace(base, dry_run=DryRunConfig(level=1))
+        return replace(
+            base, dry_run=DryRunConfig(rank_id=rank_id)
+        )
 
-    def test_default_backend_is_upgraded_to_fake(self):
-        # "nccl" is the field default and therefore indistinguishable from "not
-        # written", so asking for a dry run upgrades it silently.
-        self.assertEqual(self._config("nccl").training.backend, "fake")
+    def test_every_real_backend_is_upgraded(self):
+        # A recipe names the backend its platform really uses - hccl on
+        # Ascend, nccl on CUDA, gloo on CPU. None of them argues against the
+        # simulation, so all of them are replaced: otherwise the same
+        # one-argument launch would work on CUDA and fail on Ascend.
+        for backend in ("nccl", "hccl", "gloo"):
+            with self.subTest(backend=backend):
+                self.assertEqual(self._config(backend).training.backend, "fake")
+
+    def test_a_block_without_a_rank_is_rejected(self):
+        # Half-enabled is the worst state: the recipe reads like a simulation
+        # while every rank trains for real. The rank is the switch, so its
+        # absence must fail instead of degrading quietly.
+        with self.assertRaises(ValueError) as ctx:
+            self._config("hccl", rank_id=None)
+        message = str(ctx.exception)
+        self.assertIn("dry_run.rank_id", message)
+        self.assertIn("enables", message)
 
     def test_explicit_fake_backend_is_kept(self):
         self.assertEqual(self._config("fake").training.backend, "fake")
-
-    def test_explicit_real_backend_is_a_conflict(self):
-        with self.assertRaises(ValueError) as ctx:
-            self._config("hccl")
-        self.assertIn("dry_run", str(ctx.exception))
 
     def test_absent_block_leaves_a_real_run_alone(self):
         from hyper_parallel.trainer.config.optimization import OptimizerConfig

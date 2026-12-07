@@ -32,7 +32,6 @@ __all__ = [
     "DatasetConfig",
     "DebugConfig",
     "DryRunConfig",
-    "DryRunSnapshotConfig",
     "FSDP2Config",
     "MemoryConfig",
     "MixedPrecisionConfig",
@@ -80,7 +79,7 @@ from hyper_parallel.trainer.config.parallelism import (
     normalize_distributed_setup_overrides,
 )
 from hyper_parallel.trainer.config.target import Target
-from hyper_parallel.trainer.config.dry_run import DryRunConfig, DryRunSnapshotConfig
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.stress_detect import (
     ModelStressDetectConfig,
     OpStressDetectConfig,

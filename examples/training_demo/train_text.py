@@ -25,11 +25,12 @@ def main() -> None:
     """Build Trainer components and execute the configured training loop."""
     config: TrainerConfig = parse_training_args()
     if getattr(config, "dry_run", None) is not None:
-        # A dry_run block turns this into a simulation; the same entry point
-        # serves real and simulated runs so the demo scripts stay one file.
-        from hyper_parallel.tools.dryrun.level1 import run_level1
+        # ``--dry_run.rank_id=N`` turns this into a simulation of rank N; the
+        # same entry point serves real and simulated runs so the demo scripts
+        # stay one file.
+        from hyper_parallel.tools.dryrun import run_dry_run
 
-        run_level1(config, sys.argv[2:])
+        run_dry_run(config, sys.argv[2:])
         return
     trainer = TextTrainer(config)
     trainer.train()

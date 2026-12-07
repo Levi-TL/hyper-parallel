@@ -87,9 +87,10 @@ class TrainerConfig:
     model_integration: ModelIntegrationConfig = field(default_factory=ModelIntegrationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     dry_run: Optional[DryRunConfig] = None
-    """Simulation block. ``None`` means a real run; when present it forces
-    ``training.backend="fake"`` and pins the logical rank/world this process
-    stands for (see ``hyper_parallel.trainer.config.dry_run``)."""
+    """Simulation block. ``None`` means a real run. When present it must carry
+    ``rank_id`` - that value is the switch that selects the fake backend and
+    the one global rank this launch simulates (see
+    ``hyper_parallel.trainer.config.dry_run``)."""
     wandb: WandbConfig = field(default_factory=WandbConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
@@ -101,21 +102,30 @@ class TrainerConfig:
         """Validate combinations that span multiple config sections."""
         builtin_registry.validate_selections(self.ops)
         if self.dry_run is not None:
-            # Asking for a dry run *is* asking for the fake backend: the block
-            # only describes which rank of which world this process is, and a
-            # real collective would immediately contradict it. "nccl" is the
-            # field default, i.e. indistinguishable from "not written", so it
-            # is upgraded silently; anything else was written on purpose and
-            # must not be overridden behind the user's back.
-            if self.training.backend == "nccl":
-                self.training.backend = "fake"
-            elif self.training.backend != "fake":
+            # ``dry_run.rank_id`` is the switch: it names the one global rank
+            # this launch simulates, and asking for a simulation *is* asking
+            # for the fake backend - the block only describes which rank of
+            # which world this process is, and a real collective would
+            # immediately contradict it. A block without a rank is therefore a
+            # half-enabled run, which must fail rather than quietly train for
+            # real while the recipe reads like a simulation.
+            if self.dry_run.rank_id is None:
                 raise ValueError(
-                    "dry_run requires the fake backend, but "
-                    f"training.backend={self.training.backend!r} was set "
-                    "explicitly. Remove one of the two: dry_run already "
-                    "selects the fake backend."
+                    "dry_run.rank_id is what enables the simulation: it names "
+                    "the one global rank this launch simulates, and every other "
+                    "process of the same launch exits. Set it (for example "
+                    "--dry_run.rank_id=0) to simulate, or remove the dry_run "
+                    "block to run for real."
                 )
+            # A recipe names the backend its platform really uses: ``hccl`` on
+            # Ascend, ``nccl`` on CUDA, ``gloo`` on CPU. None of those is an
+            # argument *against* the simulation --- replacing real collectives
+            # is exactly what this block asks for --- so every one of them is
+            # upgraded in place. Only upgrading the "nccl" field default would
+            # make the one-argument launch fail on every Ascend recipe, which
+            # is the platform this runs on.
+            if self.training.backend != "fake":
+                self.training.backend = "fake"
         if (
             self.compile.enabled
             and not self.compile.selects_graph_compiler()
