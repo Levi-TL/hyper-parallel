@@ -34,7 +34,7 @@ It owns two decisions a real run never makes:
 import logging
 import os
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -50,28 +50,20 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
             exactly as ``scripts/train_lm.py`` does.
 
     Raises:
-        ValueError: ``config.dry_run`` is missing, or its ``rank_id`` lies
-            outside the world the launcher created.
+        ValueError: ``rank_id`` lies outside the world the launcher created.
     """
-    dry_run = getattr(config, "dry_run", None)
-    if dry_run is None:
-        raise ValueError(
-            "run_dry_run requires a dry_run configuration block; add "
-            "--dry_run.rank_id=<rank> to the command line."
-        )
-
     launcher_rank = int(os.environ.get("RANK", "0"))
     launcher_world_size = int(os.environ.get("WORLD_SIZE", "1"))
 
-    _check_target_rank(dry_run.rank_id, launcher_world_size)
-    if launcher_rank != dry_run.rank_id:
+    _check_target_rank(config.dry_run.rank_id, launcher_world_size)
+    if launcher_rank != config.dry_run.rank_id:
         # Return before anything observable happens: no process group, no
         # device selected, no directory created.
         logger.info(
             "dry_run.rank_id=%s: this process is rank %s of %s and has nothing "
             "to do; the matching process simulates the run. Exiting before "
             "building a process group or touching a device.",
-            dry_run.rank_id,
+            config.dry_run.rank_id,
             launcher_rank,
             launcher_world_size,
         )
@@ -86,7 +78,7 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
     TextTrainer(config).train()
 
 
-def _check_target_rank(rank_id: Optional[int], world_size: int) -> None:
+def _check_target_rank(rank_id: int, world_size: int) -> None:
     """Reject a target rank that no process in this launch can stand for.
 
     Without this, an out-of-range ``rank_id`` is silent: every process finds
@@ -94,15 +86,13 @@ def _check_target_rank(rank_id: Optional[int], world_size: int) -> None:
     nothing.
 
     Args:
-        rank_id: The configured target rank. ``None`` cannot reach here (the
-            configuration rejects a block without one), but is tolerated.
+        rank_id: The configured target rank, which the configuration guarantees
+            to be set.
         world_size: Rank count the launcher laid out.
 
     Raises:
         ValueError: ``rank_id`` is outside ``[0, world_size)``.
     """
-    if rank_id is None:
-        return
     if not 0 <= rank_id < world_size:
         raise ValueError(
             f"dry_run.rank_id={rank_id} is outside the world of size "

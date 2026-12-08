@@ -65,9 +65,6 @@ class TestTargetRankGuard(unittest.TestCase):
         _check_target_rank(0, 1)
         _check_target_rank(7, 8)
 
-    def test_unset_rank_cannot_reach_the_guard(self):
-        _check_target_rank(None, 8)
-
 
 class TestCheckpointDirScoping(unittest.TestCase):
     def test_appends_the_rank_once(self):
@@ -100,11 +97,6 @@ class TestProcessSelection(_EnvMixin, unittest.TestCase):
             run_dry_run(config)
         sidecar.assert_not_called()
         self.assertEqual(config.checkpoint.checkpoint_dir, "/out/ckpt")
-
-    def test_missing_block_is_rejected(self):
-        with self.assertRaises(ValueError) as ctx:
-            run_dry_run(SimpleNamespace(dry_run=None))
-        self.assertIn("--dry_run.rank_id", str(ctx.exception))
 
 
 if __name__ == "__main__":

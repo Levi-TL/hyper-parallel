@@ -142,6 +142,65 @@ class TestDryRunBackendCoupling(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
+class TestDryRunRecipeRefusals(unittest.TestCase):
+    """Settings needing peers a dry run does not have are refused by the recipe."""
+
+    def _config(self, *, is_async=False, load_balance=None, restore_from=None):
+        from dataclasses import replace
+
+        from hyper_parallel.components.checkpoint.config import CheckpointingConfig
+        from hyper_parallel.trainer.config.data import DataLoaderConfig
+        from hyper_parallel.trainer.config.dry_run import DryRunConfig
+        from hyper_parallel.trainer.config.optimization import OptimizerConfig
+        from hyper_parallel.trainer.config.target import Target
+        from hyper_parallel.trainer.config.trainer import TrainerConfig
+        from hyper_parallel.trainer.config.training import TrainingConfig
+
+        base = TrainerConfig(
+            model=Target(lambda: None, target_path="test.model"),
+            optimizer=OptimizerConfig(),
+            training=TrainingConfig(backend="hccl"),
+            dataloader=DataLoaderConfig(
+                target=Target(lambda: None, target_path="test.loader")
+            ),
+        )
+        return replace(
+            base,
+            checkpoint=CheckpointingConfig(is_async=is_async, restore_from=restore_from),
+            dataloader=replace(base.dataloader, load_balance=load_balance),
+            dry_run=DryRunConfig(rank_id=0),
+        )
+
+    def test_async_save_is_refused(self):
+        # The persist child waits for one plan file per rank and a dry run
+        # writes only its own. Found here, before a model exists, rather than
+        # at the first save an epoch later.
+        with self.assertRaises(ValueError) as ctx:
+            self._config(is_async=True)
+        self.assertIn("checkpoint.is_async", str(ctx.exception))
+
+    def test_collective_loading_is_refused(self):
+        # Collective loading builds real Gloo/HCCL data-plane groups that wait
+        # for peers. Refused rather than left to hang when the loader is built.
+        with self.assertRaises(ValueError) as ctx:
+            self._config(load_balance={"balance_window_size": 8})
+        self.assertIn("dataloader.load_balance", str(ctx.exception))
+
+    def test_restore_is_refused(self):
+        # Loading matches read plans across every rank of the job; one process
+        # cannot say what it would read back.
+        with self.assertRaises(ValueError) as ctx:
+            self._config(restore_from="LATEST")
+        self.assertIn("checkpoint.restore_from", str(ctx.exception))
+
+    def test_a_plain_recipe_is_accepted(self):
+        config = self._config()
+        self.assertEqual(config.training.backend, "fake")
+        self.assertFalse(config.checkpoint.is_async)
+        self.assertIsNone(config.checkpoint.restore_from)
+
+
+@unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
 class TestDryRunCliOverride(unittest.TestCase):
     """``--dry_run.rank_id=N`` turns a recipe without a dry_run block into a simulation."""
 

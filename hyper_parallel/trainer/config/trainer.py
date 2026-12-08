@@ -126,6 +126,34 @@ class TrainerConfig:
             # is the platform this runs on.
             if self.training.backend != "fake":
                 self.training.backend = "fake"
+            # Both settings ask for peers a dry run does not have: the async
+            # persist child waits for one plan file per rank, and collective
+            # loading builds real Gloo/HCCL data-plane groups. The recipe says
+            # which of them is on, so refuse it here -- building the loader or
+            # reaching the first save is a long way into a run to find out.
+            for setting, selected, fix in (
+                ("checkpoint.is_async", self.checkpoint.is_async,
+                 "set checkpoint.is_async=false"),
+                (
+                    "dataloader.load_balance",
+                    self.dataloader is not None and self.dataloader.load_balance is not None,
+                    "remove dataloader.load_balance",
+                ),
+            ):
+                if selected:
+                    raise ValueError(
+                        f"{setting} needs peers that a dry run does not have: {fix}, "
+                        "or run without dry_run.rank_id."
+                    )
+            # Loading matches read plans across every rank of the job, and a dry
+            # run is a single process: what it would read back is undefined.
+            if self.checkpoint.restore_from is not None:
+                raise ValueError(
+                    "checkpoint.restore_from cannot be used with dry_run: loading "
+                    "matches read plans across every rank of the job, and a dry run "
+                    "is one process. Remove checkpoint.restore_from to simulate, or "
+                    "run for real."
+                )
         elif self.training.backend == "fake":
             # The other half of the rule above. The fake backend exists to
             # serve a dry run only: written by hand, every process of the launch

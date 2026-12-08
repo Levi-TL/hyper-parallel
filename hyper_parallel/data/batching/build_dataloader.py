@@ -40,8 +40,6 @@ from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
     get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress, sampler_state_for_load,
 )
-from hyper_parallel.process_role import is_dry_run
-
 from hyper_parallel.data.distributed import (
     BalancingAlgorithm,
     CostModel,
@@ -242,15 +240,6 @@ def _build_native_sampler_loader(
         raise ValueError("Native BatchSampler balancing requires mesh_context.device_mesh")
     if int(getattr(mesh_context, "pp_size", 1)) != 1:
         raise ValueError("Native BatchSampler balancing does not yet support pipeline parallelism")
-    # Collective loading builds explicit Gloo/HCCL data-plane groups. A dry run
-    # is one process, so those groups would wait for peers that do not exist;
-    # refuse up front instead of hanging.
-    if is_dry_run():
-        raise ValueError(
-            "dataloader.load_balance (collective loading) is not supported on a "
-            "dry run: it creates real Gloo/HCCL data-plane groups. Remove "
-            "dataloader.load_balance or run without dry_run.rank_id."
-        )
     # Target exposes its resolved callable only as _target_; inspecting it
     # prevents replacing a second-stage dynamic selector without warning.
     target_callable = getattr(dataloader_target, "_target_", None)
