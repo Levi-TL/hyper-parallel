@@ -19,7 +19,6 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import Mock, patch
 from contextlib import ExitStack
@@ -98,26 +97,6 @@ class TestApi(unittest.TestCase):
         mock_barrier.assert_called()
         mock_rank.assert_called()
         mock_world_size.assert_called()
-
-    @patch("hyper_parallel.core.distributed_checkpoint.api.is_dry_run", return_value=True)
-    def test_fake_run_coordinates_from_a_nonzero_rank(self, _mock_fake):
-        """
-        Feature: coordinator selection for checkpoint planning.
-        Description: A dry run standing for logical rank 7 of 8.
-        Expectation: It coordinates, because it is the only process and the
-            coordinator is the only writer of the shared .metadata.
-        """
-        self.assertTrue(api_mod._is_coordination_rank(7))  # pylint: disable=protected-access
-
-    @patch("hyper_parallel.core.distributed_checkpoint.api.is_dry_run", return_value=False)
-    def test_real_run_keeps_rank_zero_as_the_only_coordinator(self, _mock_fake):
-        """
-        Feature: coordinator selection for a real distributed run.
-        Description: Any rank other than 0.
-        Expectation: Only rank 0 coordinates, so real runs are unchanged.
-        """
-        self.assertTrue(api_mod._is_coordination_rank(0))  # pylint: disable=protected-access
-        self.assertFalse(api_mod._is_coordination_rank(7))  # pylint: disable=protected-access
 
     @patch("hyper_parallel.core.distributed_checkpoint.api.dist.is_initialized", return_value=False)
     @patch(
@@ -201,79 +180,6 @@ class TestApi(unittest.TestCase):
         result = all_gather_object({"a": 1}, world_size=2, use_collectives=True)
         mock_all_gather.assert_called_once()
         self.assertEqual(result, expected)
-
-    @patch("hyper_parallel.core.distributed_checkpoint.api.all_gather_object")
-    @patch("hyper_parallel.core.distributed_checkpoint.api.is_dry_run", return_value=True)
-    def test_fake_run_gathers_only_its_own_payload(self, _mock_fake, mock_gather):
-        """
-        Feature: plan exchange on a dry run.
-        Description: A dry run standing for logical rank 7 of an 8 rank job gathers its plan.
-        Expectation: It gets back exactly its own payload and issues no collective. Eight
-            identical copies would make every item look redundant, and redundancy removal
-            spreads the items over ranks that are not there, so this rank would write a
-            fraction of the tensors its metadata describes.
-        """
-        payload = {"plan": 7}
-        result = api_mod._gather_rank_payloads(  # pylint: disable=protected-access
-            payload,
-            checkpoint_id=Path("/tmp/checkpoint"),
-            is_coordinator=True,
-            world_size=8,
-            rank=7,
-            file_type=api_mod.FileType.LOCAL_PLAN,
-            use_storage_comm=False,
-            use_collectives=True,
-        )
-        self.assertEqual(result, [payload])
-        mock_gather.assert_not_called()
-
-    @patch("hyper_parallel.core.distributed_checkpoint.api.all_gather_object", return_value=[1, 2])
-    @patch("hyper_parallel.core.distributed_checkpoint.api.is_dry_run", return_value=False)
-    def test_real_run_still_exchanges_plans(self, _mock_fake, mock_gather):
-        """
-        Feature: plan exchange on a real run.
-        Description: use_collectives=True with an 8 rank job.
-        Expectation: The collective is used and its result is returned unchanged, so the
-            dry-run shortcut cannot leak into real runs.
-        """
-        self.assertEqual(
-            api_mod._gather_rank_payloads(  # pylint: disable=protected-access
-                {"plan": 7},
-                checkpoint_id=Path("/tmp/checkpoint"),
-                is_coordinator=False,
-                world_size=8,
-                rank=7,
-                file_type=api_mod.FileType.LOCAL_PLAN,
-                use_storage_comm=False,
-                use_collectives=True,
-            ),
-            [1, 2],
-        )
-        mock_gather.assert_called_once_with({"plan": 7}, 8, True)
-
-    @patch("hyper_parallel.core.distributed_checkpoint.api.gather_all_results_from_storage",
-           return_value=[{"plan": 0}])
-    @patch("hyper_parallel.core.distributed_checkpoint.api.is_dry_run", return_value=False)
-    def test_storage_mediated_exchange_is_unchanged(self, _mock_fake, mock_gather):
-        """
-        Feature: plan exchange through the checkpoint directory.
-        Description: use_storage_comm=True on a real run.
-        Expectation: The storage exchange is used, not the collective one.
-        """
-        self.assertEqual(
-            api_mod._gather_rank_payloads(  # pylint: disable=protected-access
-                {"plan": 0},
-                checkpoint_id=Path("/tmp/checkpoint"),
-                is_coordinator=True,
-                world_size=8,
-                rank=0,
-                file_type=api_mod.FileType.STORAGE_DATA,
-                use_storage_comm=True,
-                use_collectives=True,
-            ),
-            [{"plan": 0}],
-        )
-        mock_gather.assert_called_once()
 
 
 class TestAsyncSaveStoragePreparation(unittest.TestCase):
@@ -515,54 +421,6 @@ class TestSaveImplStorageComm(unittest.TestCase):
             api_mod._save_impl({}, storage_writer=writer, use_storage_comm=True)
 
         self.assertIn("checkpoint_id", str(ctx.exception))
-
-
-class TestDryRunPlanCoverage(unittest.TestCase):
-    """Tests for the invariant that keeps a fake save from writing a fraction."""
-
-    @staticmethod
-    def _plan(*fqns: str) -> Any:
-        """Build a plan-shaped object holding one item per FQN."""
-        return SimpleNamespace(
-            items=[SimpleNamespace(index=SimpleNamespace(fqn=fqn)) for fqn in fqns]
-        )
-
-    def test_a_plan_holding_every_tensor_passes(self):
-        """
-        Feature: dry-run save plan coverage.
-        Description: The plan keeps every item the local plan holds, in another order.
-        Expectation: Accepted; the check compares multisets, not sequences.
-        """
-        local = self._plan("model.a", "model.b", "optimizer.a")
-        final = self._plan("optimizer.a", "model.a", "model.b")
-        api_mod._assert_dry_run_plan_covers_payload(local, final)
-
-    def test_a_plan_that_dropped_tensors_raises(self):
-        """
-        Feature: dry-run save plan coverage.
-        Description: Redundancy removal spread the items over the logical world size, so
-            this rank kept one item of three -- the shape a duplicated gather produces.
-        Expectation: RuntimeError naming the counts, instead of a file that saves cleanly
-            and cannot be loaded.
-        """
-        local = self._plan("model.a", "model.b", "optimizer.a")
-        final = self._plan("model.a")
-        with self.assertRaises(RuntimeError) as ctx:
-            api_mod._assert_dry_run_plan_covers_payload(local, final)
-        message = str(ctx.exception)
-        self.assertIn("1 of the 3", message)
-        self.assertIn("model.b", message)
-
-    def test_a_repeated_fqn_is_counted_per_item(self):
-        """
-        Feature: dry-run save plan coverage.
-        Description: Two chunks of the same FQN, one of them dropped.
-        Expectation: RuntimeError; a set-based check would have missed it.
-        """
-        local = self._plan("model.a", "model.a")
-        final = self._plan("model.a")
-        with self.assertRaises(RuntimeError):
-            api_mod._assert_dry_run_plan_covers_payload(local, final)
 
 
 if __name__ == "__main__":

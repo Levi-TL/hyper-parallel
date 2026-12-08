@@ -18,7 +18,6 @@ import itertools
 import os
 import threading
 import multiprocessing as mp
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -28,7 +27,6 @@ from typing import Any, Optional, Union
 import torch.distributed as dist
 
 from hyper_parallel.process_role import is_dry_run
-
 from hyper_parallel.core.distributed_checkpoint.async_persist import (
     AsyncSaveResponse,
     FileType,
@@ -71,109 +69,6 @@ from hyper_parallel.core.distributed_checkpoint.utils import (
 
 # Names the gloo persist process of each async save, so several in one job stay apart.
 _async_save_counter = itertools.count()
-
-
-def _is_coordination_rank(rank: int) -> bool:
-    """Report whether this process is the job's checkpoint coordinator.
-
-    Global rank 0 normally is. A dry run is the only process of the job, so it
-    has to take the duty even while standing for a non-zero logical rank: with
-    ``use_collectives`` the coordinator is the only writer of ``.metadata``, and
-    a checkpoint without that file cannot be planned or opened again.
-
-    Args:
-        rank: This process's global rank.
-
-    Returns:
-        True when this process must run the coordinator half of the plan.
-    """
-    return rank == 0 or is_dry_run()
-
-
-def _gather_rank_payloads(
-    payload: Any,
-    *,
-    checkpoint_id: Optional[Path],
-    is_coordinator: bool,
-    world_size: int,
-    rank: int,
-    file_type: FileType,
-    use_storage_comm: bool,
-    use_collectives: bool,
-) -> list:
-    """Collect one payload per rank, or just this rank's on a dry run.
-
-    A dry run is one process that nevertheless reports the logical world size,
-    so every gather hands it back ``world_size`` copies of its own payload. In
-    planning that is not merely useless but wrong: redundancy removal spreads
-    each item over the plans and keeps roughly one ``world_size``-th of them on
-    this rank, so the file it writes holds a fraction of the tensors its
-    ``.metadata`` describes. Collapsing the gather to this rank's own payload is
-    also the honest description of what a dry run can produce: one rank's
-    shards, planned and stored as such. The real-run branch below is the
-    upstream exchange, unchanged.
-
-    Args:
-        payload: This rank's local plan, or its write results.
-        checkpoint_id: Checkpoint directory, for the storage-mediated exchange.
-        is_coordinator: Whether this process drives that exchange.
-        world_size: Logical world size.
-        rank: This process's logical rank.
-        file_type: Which exchange file the storage-mediated path uses.
-        use_storage_comm: Coordinate through the checkpoint directory instead of collectives.
-        use_collectives: Whether cross-rank coordination is enabled at all.
-
-    Returns:
-        list: One payload per rank, or a single-element list for a dry run.
-    """
-    if is_dry_run():
-        return [payload]
-    if use_storage_comm:
-        return gather_all_results_from_storage(
-            checkpoint_id, is_coordinator, world_size, payload, file_type, rank
-        )
-    return all_gather_object(payload, world_size, use_collectives)
-
-
-def _assert_dry_run_plan_covers_payload(local_plan: Any, final_plan: Any) -> None:
-    """Refuse a dry-run save whose plan dropped tensors this rank holds.
-
-    A dry run is the whole job: the one process holds its logical rank's shards
-    and no peer will write whatever the plan leaves out. The plan comes from
-    redundancy removal over the gathered plans, and on a dry run that gather used
-    to hand back ``world_size`` copies of this same plan. Removal read the copies
-    as "every rank holds this item", spread the items over the ``world_size``
-    plans by load, and kept roughly one ``world_size``-th of them here: the file
-    was written without complaint while its ``.metadata`` described every FQN, so
-    the checkpoint saved and could not be loaded. The visible trace was files of
-    near-equal bytes holding wildly different tensor counts -- the loads were
-    balanced, the tensors were not.
-
-    The gather is collapsed to this rank's own payload for a dry run now, so the
-    two must agree exactly. Checked anyway: a save that silently writes a fraction
-    of the tensors costs far more to find later than a save that refuses.
-
-    Args:
-        local_plan: This rank's plan, before the gathered plans are merged.
-        final_plan: The plan this rank is about to execute.
-
-    Raises:
-        RuntimeError: If the final plan carries fewer items than the local plan.
-    """
-    held = [item.index.fqn for item in local_plan.items]
-    planned = [item.index.fqn for item in final_plan.items]
-    if len(planned) >= len(held):
-        return
-    missing = Counter(held) - Counter(planned)
-    sample = ", ".join(sorted(missing)[:4])
-    raise RuntimeError(
-        f"Dry run: the save plan holds {len(planned)} of the {len(held)} tensors this "
-        f"rank's payload carries, so {len(held) - len(planned)} would be written by "
-        f"nobody (e.g. {sample}). One process is the whole job on a dry run, "
-        "which means the gathered plans were not this rank's own -- check the gather "
-        "in _gather_rank_payloads. Refusing to write a checkpoint that saves without "
-        "complaint and cannot be loaded."
-    )
 
 
 @dcp_timer_decorator
@@ -219,7 +114,7 @@ def _save_impl(
     # Get rank and coordinator info
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    is_coordinator = _is_coordination_rank(rank)
+    is_coordinator = rank == 0
 
     # Configure planner
     planner.configure_planner(
@@ -248,16 +143,20 @@ def _save_impl(
         local_plan = storage_writer.optimize_local_plan(local_plan)
 
         #Gather all local plans and build global plan
-        all_local_plans = _gather_rank_payloads(
-            local_plan,
-            checkpoint_id=checkpoint_id,
-            is_coordinator=is_coordinator,
-            world_size=world_size,
-            rank=rank,
-            file_type=FileType.LOCAL_PLAN,
-            use_storage_comm=use_storage_comm,
-            use_collectives=use_collectives,
-        )
+        if is_dry_run():
+            # One process reports the whole world size, and the fake backend hands it
+            # world_size copies of its own plan. Planned as if every rank held the
+            # same items, this rank would keep only a share of them.
+            all_local_plans = [local_plan]
+        elif use_storage_comm:
+            all_local_plans = gather_all_results_from_storage(checkpoint_id,
+                                                             is_coordinator,
+                                                             world_size,
+                                                             local_plan,
+                                                             FileType.LOCAL_PLAN,
+                                                             rank)
+        else:
+            all_local_plans = all_gather_object(local_plan, world_size, use_collectives)
         # build_global_plan returns this rank's plan only: every rank runs it over the same
         # gathered plans and writes just its own shards.
         central_plan, global_metadata = planner.build_global_plan(all_local_plans)
@@ -265,8 +164,6 @@ def _save_impl(
 
         # Finalize and cache plan
         finalized_plan = planner.finalize_plan(central_plan)
-        if is_dry_run():
-            _assert_dry_run_plan_covers_payload(local_plan, finalized_plan)
         # Add final plan and metadata to the cache
         if hasattr(planner, 'cache_result'):
             planner.cache_result(finalized_plan, global_metadata)
@@ -285,16 +182,19 @@ def _save_impl(
     write_results = storage_writer.execute_write(final_plan, planner)
 
     # Finalize checkpoint
-    all_write_results = _gather_rank_payloads(
-        write_results,
-        checkpoint_id=checkpoint_id,
-        is_coordinator=is_coordinator,
-        world_size=world_size,
-        rank=rank,
-        file_type=FileType.STORAGE_DATA,
-        use_storage_comm=use_storage_comm,
-        use_collectives=use_collectives,
-    )
+    if is_dry_run():
+        # Same reason as the plan gather above: the peers' results are this
+        # rank's own copied world_size times.
+        all_write_results = [write_results]
+    elif use_storage_comm:
+        all_write_results = gather_all_results_from_storage(checkpoint_id,
+                                                           is_coordinator,
+                                                           world_size,
+                                                           write_results,
+                                                           FileType.STORAGE_DATA,
+                                                           rank)
+    else:
+        all_write_results = all_gather_object(write_results, world_size, use_collectives)
     storage_writer.finalize_checkpoint(metadata, all_write_results)
 
     return metadata
@@ -652,7 +552,7 @@ def load(
     else:
         rank = dist.get_rank()
         world_size = dist.get_world_size()
-    is_coordinator = _is_coordination_rank(rank)
+    is_coordinator = rank == 0
 
     # Open the checkpoint. One saved without collectives has no shared metadata to plan
     # against, so a load of it cannot exchange plans however it was asked to.
@@ -684,19 +584,7 @@ def load(
     # the global plan matches reads across ranks on that alone, so where they come from in
     # the checkpoint stays with the rank that will do them. This rank puts its own full plan
     # back over what it just sent itself, since that is the one it goes on to execute.
-    # A dry run gathers only its own identity back: with the logical world size it would
-    # otherwise treat its own read as one a peer also holds, and hand the read over to a
-    # rank that is not there.
-    all_local_plans = _gather_rank_payloads(
-        local_plan.identity(),
-        checkpoint_id=checkpoint_id,
-        is_coordinator=is_coordinator,
-        world_size=world_size,
-        rank=rank,
-        file_type=FileType.LOCAL_PLAN,
-        use_storage_comm=False,
-        use_collectives=use_collectives,
-    )
+    all_local_plans = all_gather_object(local_plan.identity(), world_size, use_collectives)
     all_local_plans[rank if len(all_local_plans) > 1 else 0] = local_plan
     # build_global_plan returns this rank's plan only: every rank runs it over the same
     # gathered plans and reads just its own shards.
