@@ -35,11 +35,23 @@ class TestDryRunConfigIdentity(unittest.TestCase):
     def test_rank_can_be_pinned(self):
         self.assertEqual(DryRunConfig(rank_id=8095).rank_id, 8095)
 
-    def test_rank_is_the_switch_not_a_default(self):
-        # ``None`` is the unset state that keeps a launch real; the switch is
-        # flipped by writing the rank, on the CLI or in the recipe.
-        self.assertIsNone(DryRunConfig().rank_id)
+    def test_a_block_without_a_rank_cannot_be_built(self):
+        # The block only exists in an enabled run, so its rank is required and
+        # is checked here rather than later: a half-enabled block would read
+        # like a simulation while every rank trained for real. Checked at
+        # construction, so no half-enabled block can be carried around.
+        with self.assertRaises(ValueError) as ctx:
+            DryRunConfig()
+        message = str(ctx.exception)
+        self.assertIn("dry_run.rank_id", message)
+        self.assertIn("enables", message)
         self.assertEqual(DryRunConfig(rank_id=32).rank_id, 32)
+
+    def test_rejects_a_rank_of_the_wrong_type(self):
+        # ``--dry_run.rank_id="3"`` reaches the block as a string; a comparison
+        # against zero would raise TypeError far from the recipe line.
+        with self.assertRaises(ValueError):
+            DryRunConfig(rank_id="3")
 
     def test_rejects_negative_rank(self):
         with self.assertRaises(ValueError):
@@ -95,16 +107,6 @@ class TestDryRunBackendCoupling(unittest.TestCase):
         for backend in ("nccl", "hccl", "gloo"):
             with self.subTest(backend=backend):
                 self.assertEqual(self._config(backend).training.backend, "fake")
-
-    def test_a_block_without_a_rank_is_rejected(self):
-        # Half-enabled is the worst state: the recipe reads like a simulation
-        # while every rank trains for real. The rank is the switch, so its
-        # absence must fail instead of degrading quietly.
-        with self.assertRaises(ValueError) as ctx:
-            self._config("hccl", rank_id=None)
-        message = str(ctx.exception)
-        self.assertIn("dry_run.rank_id", message)
-        self.assertIn("enables", message)
 
     def test_explicit_fake_backend_is_kept(self):
         self.assertEqual(self._config("fake").training.backend, "fake")

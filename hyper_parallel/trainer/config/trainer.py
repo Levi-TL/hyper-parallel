@@ -102,21 +102,11 @@ class TrainerConfig:
         """Validate combinations that span multiple config sections."""
         builtin_registry.validate_selections(self.ops)
         if self.dry_run is not None:
-            # ``dry_run.rank_id`` is the switch: it names the one global rank
-            # this launch simulates, and asking for a simulation *is* asking
-            # for the fake backend - the block only describes which rank of
-            # which world this process is, and a real collective would
-            # immediately contradict it. A block without a rank is therefore a
-            # half-enabled run, which must fail rather than quietly train for
-            # real while the recipe reads like a simulation.
-            if self.dry_run.rank_id is None:
-                raise ValueError(
-                    "dry_run.rank_id is what enables the simulation: it names "
-                    "the one global rank this launch simulates, and every other "
-                    "process of the same launch exits. Set it (for example "
-                    "--dry_run.rank_id=0) to simulate, or remove the dry_run "
-                    "block to run for real."
-                )
+            # Asking for a simulation *is* asking for the fake backend: the
+            # block only says which rank of which world this process is, and a
+            # real collective would immediately contradict it. The block itself
+            # rejects a run without a rank (see ``DryRunConfig``), so everything
+            # below only has to act on a fully specified simulation.
             # A recipe names the backend its platform really uses: ``hccl`` on
             # Ascend, ``nccl`` on CUDA, ``gloo`` on CPU. None of those is an
             # argument *against* the simulation --- replacing real collectives
