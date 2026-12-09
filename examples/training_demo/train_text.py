@@ -28,7 +28,7 @@ def main() -> None:
         # ``--dry_run.rank_id=N`` turns this into a simulation of rank N; the
         # same entry point serves real and simulated runs so the demo scripts
         # stay one file.
-        from hyper_parallel.tools.dryrun import run_dry_run
+        from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
 
         run_dry_run(config, sys.argv[2:])
         return

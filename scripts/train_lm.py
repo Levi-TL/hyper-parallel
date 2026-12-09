@@ -30,7 +30,7 @@ def main() -> None:
         # turns it into a simulation of rank N. Dispatching here keeps
         # scripts/train_lm.py usable for both, instead of forcing users to
         # remember a second entry point.
-        from hyper_parallel.tools.dryrun import run_dry_run
+        from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
 
         run_dry_run(config, sys.argv[2:])
         return

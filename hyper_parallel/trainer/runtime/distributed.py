@@ -134,7 +134,7 @@ def initialize_distributed(backend: str = "nccl") -> Any:
     if not dist.is_initialized():
         effective_backend = backend
         if backend == "fake":
-            from hyper_parallel.distributed.fake_backend import (
+            from hyper_parallel.distributed.fake_backend import (  # pylint: disable=C0415
                 ensure_fake_backend_supports_device,
                 verify_fake_backend_bound,
             )

@@ -73,7 +73,7 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
     _start_codegen_sidecar(config, overrides)
 
     # Imported late: the trainer pulls in the whole parallel stack.
-    from hyper_parallel.trainer.text_trainer import TextTrainer
+    from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
 
     TextTrainer(config).train()
 
@@ -128,6 +128,7 @@ def _start_codegen_sidecar(config: Any, overrides: Sequence[str]) -> None:
     yaml_path = getattr(config, "_yaml_path", None)
     if not yaml_path:
         return
-    from hyper_parallel.codegen.train_sidecar import start_codegen_sidecar
+    # Codegen is only needed by runs that were configured with a YAML recipe.
+    from hyper_parallel.codegen.train_sidecar import start_codegen_sidecar  # pylint: disable=C0415
 
     start_codegen_sidecar(yaml_path, list(overrides))

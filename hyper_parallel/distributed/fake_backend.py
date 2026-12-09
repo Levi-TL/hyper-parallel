@@ -43,6 +43,9 @@ left untouched: overwriting its ``npu`` entry is what broke real HCCL runs in
 pytorch/pytorch#159945.
 """
 
+from __future__ import annotations
+
+import importlib
 import logging
 
 logger = logging.getLogger(__name__)
@@ -78,8 +81,6 @@ def _fake_capability(dist) -> list[str] | None:
 
 def _import_fake_backend_module(dist) -> str | None:
     """Import whichever module registers ``fake`` in this torch build."""
-    import importlib
-
     for module_name in _FAKE_BACKEND_MODULES:
         try:
             importlib.import_module(module_name)
@@ -108,7 +109,8 @@ def ensure_fake_backend_supports_device(device_type: str) -> bool:
         return True
 
     try:
-        import torch.distributed as dist
+        # torch is optional here: this module must import on a host without it.
+        import torch.distributed as dist  # pylint: disable=C0415
     except ImportError:
         logger.warning(
             "torch is not installed; skipping the fake-backend device binding "
@@ -152,8 +154,9 @@ def verify_fake_backend_bound(device_type: str) -> bool:
     Raises:
         RuntimeError: The default PG has no backend bound to ``device_type``.
     """
-    import torch
-    import torch.distributed as dist
+    # Deferred like the probe above: the caller has already loaded torch.
+    import torch  # pylint: disable=C0415
+    import torch.distributed as dist  # pylint: disable=C0415
 
     default_group = dist.distributed_c10d._get_default_group()
     try:
