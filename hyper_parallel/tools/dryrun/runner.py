@@ -14,19 +14,25 @@
 # ============================================================================
 """Dry-run runner: one simulated rank, real compute, fake collectives.
 
-The launch is the real one (``torchrun ... <entry> recipe.yaml``) plus one
-argument, ``--dry_run.rank_id=N``. The launcher still starts every process of
-the topology, so ``WORLD_SIZE`` is the real world size, but only the process
-that the launcher started as rank ``N`` trains: it runs the real rank-``N`` code
-path with the fake backend (compute, allocator, weights and data stay real;
-collectives are local no-ops). Every other process returns from
-:func:`run_dry_run` before a process group exists or a device is touched, so a
-simulation costs one card.
+A dry run is one process that stands for a whole topology: it is started as
+``python -m <entry> <recipe> --dry_run.rank_id=N`` (with ``world_size`` in the
+block when no launcher supplies one), builds a process group for the simulated
+world by itself, and runs the real rank-``N`` code path with the fake backend.
+Compute, allocator, weights and data stay real; collectives are local no-ops.
+No peers are needed and one card is used.
+
+The process adopts the identity the launcher would have given it: ``RANK`` and
+``WORLD_SIZE`` are written from the configuration before anything else runs, so
+every consumer of those variables --- log gating, sidecar startup, data
+preparation, the process group itself --- sees the rank being simulated instead
+of the physical process. One assignment, one identity, no second source.
 
 This module does not build a trainer and does not replace the training loop.
-It owns two decisions a real run never makes:
+It owns three decisions a real run never makes:
 
-* which process of the launch trains (``RANK == dry_run.rank_id``);
+* refusing a launch with peers, where every process would train the same rank
+  and fight over one device;
+* adopting the simulated identity;
 * where the checkpoint goes, so that simulations of different ranks, started
   against the same recipe, do not write into one directory.
 """
@@ -34,7 +40,7 @@ It owns two decisions a real run never makes:
 import logging
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -44,32 +50,18 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
 
     Args:
         config: Resolved ``TrainerConfig`` whose ``dry_run`` block is set and
-            carries a ``rank_id``. The block already selected
-            ``training.backend="fake"`` at configuration time.
+            carries a ``rank_id`` and a resolved ``world_size``. The block
+            already selected ``training.backend="fake"`` at configuration time.
         overrides: Remaining CLI overrides, forwarded to the codegen sidecar
             exactly as ``scripts/train_lm.py`` does.
 
     Raises:
-        ValueError: ``rank_id`` lies outside the world the launcher created.
+        ValueError: The launch started more than one process.
     """
-    launcher_rank = int(os.environ.get("RANK", "0"))
-    launcher_world_size = int(os.environ.get("WORLD_SIZE", "1"))
-
-    _check_target_rank(config.dry_run.rank_id, launcher_world_size)
-    if launcher_rank != config.dry_run.rank_id:
-        # Return before anything observable happens: no process group, no
-        # device selected, no directory created.
-        logger.info(
-            "dry_run.rank_id=%s: this process is rank %s of %s and has nothing "
-            "to do; the matching process simulates the run. Exiting before "
-            "building a process group or touching a device.",
-            config.dry_run.rank_id,
-            launcher_rank,
-            launcher_world_size,
-        )
-        return
-
-    _scope_checkpoint_dir(config, launcher_rank)
+    rank_id = config.dry_run.rank_id
+    _refuse_multi_process_launch()
+    _adopt_identity(rank_id, config.dry_run.world_size)
+    _scope_checkpoint_dir(config, rank_id)
     _start_codegen_sidecar(config, overrides)
 
     # Imported late: the trainer pulls in the whole parallel stack.
@@ -78,28 +70,69 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
     TextTrainer(config).train()
 
 
-def _check_target_rank(rank_id: int, world_size: int) -> None:
-    """Reject a target rank that no process in this launch can stand for.
+def _refuse_multi_process_launch() -> None:
+    """Refuse to run as one process of a launch that laid out several.
 
-    Without this, an out-of-range ``rank_id`` is silent: every process finds
-    itself not matching, exits cleanly, and the run reports success having done
-    nothing.
+    A simulation builds the whole world inside one process, so the other
+    processes of such a launch have nothing to do --- but nothing would stop
+    them either. Each one would adopt the same simulated rank and run the same
+    training step: they are not peers of each other (the fake backend has no
+    peers), they are N identical copies. They would occupy N devices, do N
+    times the work for one result, and write the same ``rank_{n}`` checkpoint
+    files from N processes at once.
 
-    Args:
-        rank_id: The configured target rank, which the configuration guarantees
-            to be set.
-        world_size: Rank count the launcher laid out.
+    The launcher is recognised by ``RANK``, not by ``WORLD_SIZE``: torchrun
+    writes both, while a plain launch may set ``WORLD_SIZE`` alone to declare
+    the world it simulates, and the configuration reads that as a declaration
+    rather than as a process count.
+
+    Checked before the identity is adopted, while the variables still describe
+    the real launch.
 
     Raises:
-        ValueError: ``rank_id`` is outside ``[0, world_size)``.
+        ValueError: The launcher laid out more than one process, or wrote a
+            ``WORLD_SIZE`` that is not an integer.
     """
-    if not 0 <= rank_id < world_size:
+    if os.environ.get("RANK") is None:
+        # No launcher: nothing laid out a process list. A ``WORLD_SIZE`` here is
+        # a hand-written declaration of the simulated world, if anything.
+        return
+    raw_world = os.environ.get("WORLD_SIZE")
+    if raw_world is None:
+        return
+    try:
+        world_size = int(raw_world)
+    except ValueError as exc:
         raise ValueError(
-            f"dry_run.rank_id={rank_id} is outside the world of size "
-            f"{world_size} this launch created. Launch the topology the "
-            "simulation should run in (torchrun --nnodes/--nproc-per-node) or "
-            f"pick a rank below {world_size}."
-        )
+            f"WORLD_SIZE={raw_world!r} written by the launcher is not an "
+            "integer, so the process count of this launch is unknown."
+        ) from exc
+    if world_size <= 1:
+        return
+    raise ValueError(
+        f"this launch started {world_size} processes, but a dry run is one "
+        "process: it builds a process group for the whole simulated world by "
+        "itself and needs no peers. Start it with python instead of torchrun."
+    )
+
+
+def _adopt_identity(rank_id: int, world_size: Optional[int]) -> None:
+    """Write the simulated rank and world size into the launcher variables.
+
+    Code throughout the tree reads ``RANK`` and ``WORLD_SIZE`` directly. Rather
+    than making each of them aware of the dry-run block, the launch writes the
+    identity the block describes once, here, so every reader keeps working
+    unchanged and all of them agree on which rank is running.
+
+    Args:
+        rank_id: Global rank this process stands for.
+        world_size: Rank count of the world being simulated, or ``None`` when
+            the configuration did not resolve one (it refuses that before a
+            launch starts, so this only guards direct calls).
+    """
+    os.environ["RANK"] = str(rank_id)
+    if world_size is not None:
+        os.environ["WORLD_SIZE"] = str(world_size)
 
 
 def _scope_checkpoint_dir(config: Any, rank: int) -> None:

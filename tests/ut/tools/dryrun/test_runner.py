@@ -14,19 +14,19 @@
 # ============================================================================
 """Dry-run runner contract (no torch required for the cases below).
 
-The runner makes two decisions a real run never makes: which process of the
-launch trains, and where its checkpoint goes. These cases pin both without
-building a trainer.
+The runner makes decisions a real run never makes: it refuses a launch with
+peers, adopts the simulated identity, and scopes the checkpoint directory.
+These cases pin all three without building a trainer.
 """
 
 import os
+import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from hyper_parallel.tools.dryrun.runner import (
-    _check_target_rank,
     _scope_checkpoint_dir,
     run_dry_run,
 )
@@ -53,17 +53,22 @@ class _EnvMixin:
                 os.environ[key] = value
 
 
-class TestTargetRankGuard(unittest.TestCase):
-    def test_out_of_range_rank_fails_instead_of_running_nothing(self):
-        # Every process would find itself not matching, exit cleanly, and the
-        # launch would report success having done nothing.
-        with self.assertRaises(ValueError) as ctx:
-            _check_target_rank(8, 8)
-        self.assertIn("rank_id=8", str(ctx.exception))
+def _run(cfg, calls):
+    """Run the runner against a trainer stub, recording what it did."""
+    module = ModuleType("hyper_parallel.trainer.text_trainer")
 
-    def test_a_rank_inside_the_world_is_accepted(self):
-        _check_target_rank(0, 1)
-        _check_target_rank(7, 8)
+    class _Trainer:
+        def __init__(self, config):
+            calls.append("init")
+
+        def train(self):
+            calls.append("train")
+
+    module.TextTrainer = _Trainer
+    with patch.dict(
+        sys.modules, {"hyper_parallel.trainer.text_trainer": module}
+    ), patch("hyper_parallel.tools.dryrun.runner._start_codegen_sidecar"):
+        run_dry_run(cfg)
 
 
 class TestCheckpointDirScoping(unittest.TestCase):
@@ -88,15 +93,74 @@ class TestCheckpointDirScoping(unittest.TestCase):
         self.assertTrue(config.checkpoint.checkpoint_dir.endswith("rank_2"))
 
 
-class TestProcessSelection(_EnvMixin, unittest.TestCase):
-    def test_other_ranks_exit_before_anything_is_built(self):
+class TestMultiProcessLaunchRefused(_EnvMixin, unittest.TestCase):
+    """A simulation builds the whole world in one process; peers have no role."""
+
+    def test_a_launch_with_peers_is_refused(self):
+        # Left alone, every process would adopt the same simulated rank and run
+        # the same step: N identical copies on N devices, writing the same
+        # rank-scoped checkpoint files.
         os.environ["RANK"] = "5"
         os.environ["WORLD_SIZE"] = "8"
-        config = _config(SimpleNamespace(rank_id=3), checkpoint_dir="/out/ckpt")
-        with patch("hyper_parallel.tools.dryrun.runner._start_codegen_sidecar") as sidecar:
-            run_dry_run(config)
-        sidecar.assert_not_called()
-        self.assertEqual(config.checkpoint.checkpoint_dir, "/out/ckpt")
+        with self.assertRaises(ValueError) as ctx:
+            run_dry_run(_config(SimpleNamespace(rank_id=3, world_size=8192)))
+        self.assertIn("one process", str(ctx.exception))
+
+    def test_an_unreadable_process_count_is_refused(self):
+        # torchrun always writes an integer; a mangled value means the process
+        # count is unknown, and guessing it would scope the world wrongly.
+        os.environ["RANK"] = "0"
+        os.environ["WORLD_SIZE"] = "many"
+        with self.assertRaises(ValueError) as ctx:
+            run_dry_run(_config(SimpleNamespace(rank_id=0, world_size=1)))
+        self.assertIn("WORLD_SIZE", str(ctx.exception))
+
+
+class TestSingleProcessLaunch(_EnvMixin, unittest.TestCase):
+    """A plain ``python -m ...`` launch has no launcher variables."""
+
+    def test_the_declared_identity_is_adopted(self):
+        os.environ.pop("RANK", None)
+        os.environ.pop("WORLD_SIZE", None)
+        calls = []
+        config = _config(SimpleNamespace(rank_id=3, world_size=8192), "/out/ckpt")
+        _run(config, calls)
+
+        self.assertEqual(calls, ["init", "train"])
+        # Written once, so every consumer of these variables in the tree sees
+        # the rank being simulated rather than the physical process.
+        self.assertEqual(os.environ["RANK"], "3")
+        self.assertEqual(os.environ["WORLD_SIZE"], "8192")
+        # Scoped by the simulated rank, not by the process index.
+        self.assertTrue(config.checkpoint.checkpoint_dir.endswith("rank_3"))
+
+    def test_a_single_process_launcher_is_accepted(self):
+        # ``torchrun --nproc-per-node=1`` is one process too; its variables are
+        # replaced by the simulated identity instead of being read.
+        os.environ["RANK"] = "0"
+        os.environ["WORLD_SIZE"] = "1"
+        calls = []
+        config = _config(SimpleNamespace(rank_id=7, world_size=8))
+        _run(config, calls)
+
+        self.assertEqual(calls, ["init", "train"])
+        self.assertEqual(os.environ["RANK"], "7")
+        self.assertEqual(os.environ["WORLD_SIZE"], "8")
+
+    def test_a_hand_written_world_is_not_a_process_count(self):
+        # ``WORLD_SIZE=8192 python -m ...`` declares the world to simulate; no
+        # launcher wrote it, so there is no process list to refuse. Reading it
+        # as a process count would reject exactly the single-process launch the
+        # declaration is for.
+        os.environ.pop("RANK", None)
+        os.environ["WORLD_SIZE"] = "8192"
+        calls = []
+        config = _config(SimpleNamespace(rank_id=3, world_size=8192))
+        _run(config, calls)
+
+        self.assertEqual(calls, ["init", "train"])
+        self.assertEqual(os.environ["RANK"], "3")
+        self.assertEqual(os.environ["WORLD_SIZE"], "8192")
 
 
 if __name__ == "__main__":

@@ -20,9 +20,10 @@ distributed backend that such a launch runs on. The two cannot drift apart
 because the configuration rejects ``training.backend='fake'`` without a
 ``dry_run`` block.
 
-A dry run is launched exactly like a real one; only the process the launcher
-started as rank ``dry_run.rank_id`` trains, on the ``fake`` backend. That process
-runs the real code path of its rank. Two questions come up in that code path:
+A dry run is one process that stands for the whole topology: it adopts the
+identity its block declares (``rank_id`` and ``world_size``), builds the process
+group for that world by itself, and runs the real code path of that rank on the
+``fake`` backend. Two questions come up in that code path:
 
 * :func:`is_dry_run` - "are the collectives no-ops?". Code that would otherwise
   wait for data a no-op never delivers (a batch broadcast, an object gather that

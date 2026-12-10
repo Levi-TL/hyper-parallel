@@ -350,12 +350,22 @@ class BaseTrainer(Stateful, ABC):
                 f"(got accelerator.pp_size={self.config.accelerator.pp_size}). "
                 "Pipeline-parallel questions need a real distributed run."
             )
-        initialize_distributed(backend=backend)
+        # A simulation carries its own identity: the rank it stands for and the
+        # world that rank belongs to. Both come from the dry_run block, which
+        # resolved the world from the recipe or the launcher at configuration
+        # time, so the process group and the shard arithmetic describe the same
+        # topology. A real run passes neither and keeps the launcher's.
+        dry_run = getattr(self.config, "dry_run", None)
+        initialize_distributed(
+            backend=backend,
+            rank=dry_run.rank_id if dry_run is not None else None,
+            world_size=dry_run.world_size if dry_run is not None else None,
+        )
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
-        if getattr(self.config, "dry_run", None) is not None:
+        if dry_run is not None:
             # Banner before any model work: everything this process writes is
             # the work of one simulated rank, and a reader of the log has to be
             # able to tell that from the first lines rather than from values

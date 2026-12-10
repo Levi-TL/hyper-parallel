@@ -20,6 +20,7 @@ interacts with ``training.backend``. They are deliberately torch-free so they
 run on any machine.
 """
 
+import os
 import unittest
 
 from hyper_parallel.trainer.config.dry_run import DryRunConfig
@@ -57,24 +58,63 @@ class TestDryRunConfigIdentity(unittest.TestCase):
         with self.assertRaises(ValueError):
             DryRunConfig(rank_id=-1)
 
-    def test_rank_id_is_the_only_field(self):
-        # One field is the whole contract: set it and the launch is a
-        # simulation of that rank. Extra knobs here would each need a
-        # branch in the real code path.
+    def test_the_block_names_a_rank_and_a_world(self):
+        # Two fields are the whole contract: which rank to stand for, and how
+        # large the world is when the launch does not say.
         from dataclasses import fields
 
-        self.assertEqual([f.name for f in fields(DryRunConfig)], ["rank_id"])
+        self.assertEqual(
+            [f.name for f in fields(DryRunConfig)], ["rank_id", "world_size"]
+        )
 
-    def test_world_size_is_not_a_config_field(self):
-        # The world size has exactly one source: ``WORLD_SIZE``, written by the
-        # launcher. A field here would let the recipe and the process list
-        # disagree about the topology, and the resulting shard arithmetic would
-        # silently describe a world that is not running.
-        from dataclasses import fields
 
-        self.assertNotIn("world_size", {f.name for f in fields(DryRunConfig)})
-        with self.assertRaises(TypeError):
-            DryRunConfig(world_size=8096)
+class TestDryRunWorld(unittest.TestCase):
+    """The simulated world comes from the recipe, or from the launcher."""
+
+    def setUp(self):
+        # A plain ``python -m ...`` launch writes no launcher variables. Cases
+        # that want one set it themselves.
+        self._saved = os.environ.pop("WORLD_SIZE", None)
+
+    def tearDown(self):
+        if self._saved is not None:
+            os.environ["WORLD_SIZE"] = self._saved
+
+    def test_world_can_be_declared(self):
+        # A plain launch writes no WORLD_SIZE, so a single process standing for
+        # a larger world has to declare one.
+        self.assertEqual(DryRunConfig(rank_id=3, world_size=8192).world_size, 8192)
+
+    def test_world_falls_back_to_the_launcher(self):
+        # torchrun --nnodes=1 --nproc-per-node=8 writes 8; the block does not
+        # have to repeat it.
+        os.environ["WORLD_SIZE"] = "8"
+        self.assertEqual(DryRunConfig(rank_id=3).world_size, 8)
+
+    def test_declared_world_wins_over_the_launcher(self):
+        # One process can stand for a world larger than the launch laid out.
+        os.environ["WORLD_SIZE"] = "8"
+        self.assertEqual(DryRunConfig(rank_id=3, world_size=8192).world_size, 8192)
+
+    def test_world_stays_unset_without_a_launcher(self):
+        # Nothing to resolve from: the block is accepted here and refused by
+        # the configuration once every override is applied, where the message
+        # can say how to fix it.
+        self.assertIsNone(DryRunConfig(rank_id=3).world_size)
+
+    def test_rejects_a_world_of_the_wrong_type(self):
+        with self.assertRaises(ValueError):
+            DryRunConfig(rank_id=0, world_size="8192")
+
+    def test_rejects_a_world_below_one(self):
+        with self.assertRaises(ValueError):
+            DryRunConfig(rank_id=0, world_size=0)
+
+    def test_rejects_an_unreadable_launcher_value(self):
+        os.environ["WORLD_SIZE"] = "many"
+        with self.assertRaises(ValueError) as ctx:
+            DryRunConfig(rank_id=0)
+        self.assertIn("WORLD_SIZE", str(ctx.exception))
 
 
 @unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
