@@ -31,7 +31,7 @@ from hyper_parallel.tools.dryrun.runner import (
     run_dry_run,
 )
 
-_SAVED_ENV_KEYS = ("RANK", "WORLD_SIZE")
+_SAVED_ENV_KEYS = ("RANK", "WORLD_SIZE", "LOCAL_RANK")
 
 
 def _config(dry_run, checkpoint_dir=None):
@@ -122,6 +122,7 @@ class TestSingleProcessLaunch(_EnvMixin, unittest.TestCase):
     def test_the_declared_identity_is_adopted(self):
         os.environ.pop("RANK", None)
         os.environ.pop("WORLD_SIZE", None)
+        os.environ.pop("LOCAL_RANK", None)
         calls = []
         config = _config(SimpleNamespace(rank_id=3, world_size=8192), "/out/ckpt")
         _run(config, calls)
@@ -131,8 +132,21 @@ class TestSingleProcessLaunch(_EnvMixin, unittest.TestCase):
         # the rank being simulated rather than the physical process.
         self.assertEqual(os.environ["RANK"], "3")
         self.assertEqual(os.environ["WORLD_SIZE"], "8192")
+        # One process, one card: the device index is 0 whatever rank is being
+        # simulated, and it must exist -- torch's get_node_local_rank() raises
+        # instead of defaulting when LOCAL_RANK is absent.
+        self.assertEqual(os.environ["LOCAL_RANK"], "0")
         # Scoped by the simulated rank, not by the process index.
         self.assertTrue(config.checkpoint.checkpoint_dir.endswith("rank_3"))
+
+    def test_the_device_index_is_replaced_not_inherited(self):
+        # A stale LOCAL_RANK from whatever started this shell would point the
+        # process at another card; one process owns one card, so it is 0 no
+        # matter what the environment said.
+        os.environ["LOCAL_RANK"] = "5"
+        calls = []
+        _run(_config(SimpleNamespace(rank_id=3, world_size=8192)), calls)
+        self.assertEqual(os.environ["LOCAL_RANK"], "0")
 
     def test_a_single_process_launcher_is_accepted(self):
         # ``torchrun --nproc-per-node=1`` is one process too; its variables are

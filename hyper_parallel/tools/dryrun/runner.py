@@ -21,11 +21,12 @@ world by itself, and runs the real rank-``N`` code path with the fake backend.
 Compute, allocator, weights and data stay real; collectives are local no-ops.
 No peers are needed and one card is used.
 
-The process adopts the identity the launcher would have given it: ``RANK`` and
-``WORLD_SIZE`` are written from the configuration before anything else runs, so
-every consumer of those variables --- log gating, sidecar startup, data
-preparation, the process group itself --- sees the rank being simulated instead
-of the physical process. One assignment, one identity, no second source.
+The process adopts the identity the launcher would have given it: ``RANK``,
+``WORLD_SIZE`` and ``LOCAL_RANK`` are written from the configuration before
+anything else runs, so every consumer of those variables --- log gating,
+sidecar startup, data preparation, the process group itself, torch's node-local
+rank lookup --- sees the rank being simulated instead of the physical process.
+One assignment, one identity, no second source.
 
 This module does not build a trainer and does not replace the training loop.
 It owns three decisions a real run never makes:
@@ -117,12 +118,22 @@ def _refuse_multi_process_launch() -> None:
 
 
 def _adopt_identity(rank_id: int, world_size: Optional[int]) -> None:
-    """Write the simulated rank and world size into the launcher variables.
+    """Write the simulated identity into the launcher variables.
 
-    Code throughout the tree reads ``RANK`` and ``WORLD_SIZE`` directly. Rather
-    than making each of them aware of the dry-run block, the launch writes the
-    identity the block describes once, here, so every reader keeps working
-    unchanged and all of them agree on which rank is running.
+    Code throughout the tree reads ``RANK``, ``WORLD_SIZE`` and ``LOCAL_RANK``
+    directly. Rather than making each of them aware of the dry-run block, the
+    launch writes the identity the block describes once, here, so every reader
+    keeps working unchanged and all of them agree on which rank is running.
+
+    ``LOCAL_RANK`` is the device index, not the simulated rank: a dry run
+    occupies exactly one card and is the only process on its node, so its
+    local index is 0. Leaving it unset is not an option --- torchrun is the
+    only thing that writes it, and ``torch.distributed.get_node_local_rank()``
+    raises ``RuntimeError: LOCAL_RANK is not in the environment`` rather than
+    defaulting, which aborted the trainer before the first step. A run that
+    wants a different card moves it into view with
+    ``ASCEND_RT_VISIBLE_DEVICES`` / ``CUDA_VISIBLE_DEVICES``, so that it is
+    device 0 of this process.
 
     Args:
         rank_id: Global rank this process stands for.
@@ -133,6 +144,7 @@ def _adopt_identity(rank_id: int, world_size: Optional[int]) -> None:
     os.environ["RANK"] = str(rank_id)
     if world_size is not None:
         os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = "0"
 
 
 def _scope_checkpoint_dir(config: Any, rank: int) -> None:

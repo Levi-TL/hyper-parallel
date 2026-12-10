@@ -15,10 +15,11 @@
 """Binding of torch's ``fake`` distributed backend to an accelerator.
 
 A dry run keeps compute real and replaces collectives with local no-ops through
-torch's ``fake`` backend. The launch is the real one, so ``RANK`` /
-``WORLD_SIZE`` / ``LOCAL_RANK`` are read exactly as a real run reads them. Two
-properties of the PyTorch fake backend need handling on an accelerator that
-torch does not list:
+torch's ``fake`` backend. ``RANK`` / ``WORLD_SIZE`` / ``LOCAL_RANK`` are read
+exactly as a real run reads them; a dry run writes all three from its
+configuration before the trainer starts, which is what lets one process stand
+for a larger world. Two properties of the PyTorch fake backend need handling on
+an accelerator that torch does not list:
 
 1. ``rank`` and ``world_size`` must be passed explicitly. The fake backend
    skips env rendezvous, so ``dist.init_process_group(backend="fake")`` without
