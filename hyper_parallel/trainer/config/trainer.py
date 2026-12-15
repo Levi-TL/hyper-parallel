@@ -18,6 +18,7 @@ Split from ``auto_models/trainer/config.py`` in stage 7 (05 §15.2.5);
 class name, fields and defaults are unchanged.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, List, Literal, Optional
 
@@ -39,6 +40,7 @@ from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
     PlanOverride,
 )
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.target import Target, _serialize_config_value
 from hyper_parallel.trainer.config.stress_detect import StressDetectConfig
 from hyper_parallel.trainer.config.training import (
@@ -89,6 +91,10 @@ class TrainerConfig:
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
     dry_run: Optional[Any] = None
+    """Simulation block. ``None`` means a real run; the unified block (issue
+    #2007) carries ``level`` (0 or 1), ``rank_id`` and ``world_size``. A
+    legacy mapping carrying ``ranks``/``snapshot`` is kept for the original
+    ``hyper_parallel.tools.dryrun`` entry point (level 0)."""
     magi: Optional[Any] = None
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
@@ -164,8 +170,67 @@ class TrainerConfig:
                 or self.accelerator.encoder_parallel.enabled):
             raise ValueError("MPipe VLM training requires TP1, CP1 and encoder_parallel disabled")
 
+    def _normalize_dry_run(self) -> None:
+        """Resolve the unified dry_run mapping and couple it to the backend.
+
+        The YAML field is kept loosely typed so the original level-0 recipes
+        (``dry_run.ranks`` / ``dry_run.snapshot``) still resolve exactly as
+        before. A mapping carrying any of the unified #2007 fields is converted
+        to :class:`DryRunConfig`, which validates the identity, and then:
+
+        * any real backend named by the recipe is upgraded to ``fake``;
+        * level 1 refuses features that depend on real peers (async save,
+          collective loading, restore_from), before a model exists;
+        * a recipe that writes ``training.backend='fake'`` without a dry_run
+          block is rejected.
+        """
+        dry_run = self.dry_run
+        if isinstance(dry_run, Mapping) and any(
+            key in dry_run for key in ("level", "rank_id", "world_size")
+        ):
+            try:
+                dry_run = DryRunConfig(**dict(dry_run))
+            except TypeError as exc:
+                raise ValueError(f"invalid dry_run configuration: {exc}") from exc
+            self.dry_run = dry_run
+
+        if isinstance(dry_run, DryRunConfig):
+            if self.training.backend != "fake":
+                self.training.backend = "fake"
+            if dry_run.level == 1:
+                for setting, selected, fix in (
+                    ("checkpoint.is_async", self.checkpoint.is_async,
+                     "set checkpoint.is_async=false"),
+                    (
+                        "dataloader.load_balance",
+                        self.dataloader is not None and self.dataloader.load_balance is not None,
+                        "remove dataloader.load_balance",
+                    ),
+                ):
+                    if selected:
+                        raise ValueError(
+                            f"{setting} needs peers that a dry run does not have: {fix}, "
+                            "or run without dry_run."
+                        )
+                if self.checkpoint.restore_from is not None:
+                    raise ValueError(
+                        "checkpoint.restore_from cannot be used with dry_run: loading "
+                        "matches read plans across every rank of the job, and a dry run "
+                        "is one process. Remove checkpoint.restore_from to simulate, or "
+                        "run for real."
+                    )
+            return
+
+        if self.training.backend == "fake":
+            raise ValueError(
+                "training.backend='fake' is selected by the dry_run block and must "
+                "not be set on its own. Add a dry_run block with level, rank_id and "
+                "world_size to simulate, or name a real backend (nccl, hccl or gloo)."
+            )
+
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""
+        self._normalize_dry_run()
         builtin_registry.validate_selections(self.ops)
         if (
             self.compile.enabled

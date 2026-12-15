@@ -15,10 +15,12 @@
 """CLI entry point for running FakeTensor memory dry-run under ``torchrun``."""
 
 import logging
+import sys
 
 from hyper_parallel.tools.dryrun import HyperModelsDryRunRunner
 from hyper_parallel.tools.dryrun.config import resolve_dryrun_config
 from hyper_parallel.tools.dryrun.runtime import DryRunRuntime
+from hyper_parallel.trainer.config.dry_run import DryRunConfig as UnifiedDryRunConfig
 from hyper_parallel.trainer.config.parser import parse_training_args
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,13 @@ logger = logging.getLogger(__name__)
 def main() -> None:
     """Run dry-run from a resolved training YAML and optional CLI overrides."""
     config = parse_training_args()
+    if isinstance(config.dry_run, UnifiedDryRunConfig):
+        # Unified single-process interface (issue #2007): the block carries
+        # level/rank_id/world_size and dispatches both levels from one process.
+        from hyper_parallel.tools.dryrun import run_dry_run  # pylint: disable=C0415
+
+        run_dry_run(config, sys.argv[2:])
+        return
     dry_run = resolve_dryrun_config(config.dry_run)
     config.dry_run = dry_run
     runtime = DryRunRuntime.from_torchrun_env()

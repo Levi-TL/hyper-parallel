@@ -17,9 +17,14 @@
 
 from hyper_parallel.distributed.ragged_collectives import (
     exchange_counts as ep_exchange_counts,
+    mirror_expert_ids,
+    mirrors_peers,
     ragged_all_to_all as ep_all_to_all,
     ragged_all_to_all_async as ep_all_to_all_async,
     split_sizes as ep_split_sizes,
 )
 
-__all__ = ["ep_exchange_counts", "ep_split_sizes", "ep_all_to_all", "ep_all_to_all_async"]
+__all__ = [
+    "ep_exchange_counts", "ep_split_sizes", "ep_all_to_all", "ep_all_to_all_async",
+    "mirror_expert_ids", "mirrors_peers",
+]

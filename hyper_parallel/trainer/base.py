@@ -60,6 +60,7 @@ from hyper_parallel.trainer.config import (
     normalize_distributed_setup_overrides,
     save_configs,
 )
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.data.dataset_logging import enable_dataset_logging
 from hyper_parallel.data.batching import (
     OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, TokenBatchLoader, build_dataloader,
@@ -384,12 +385,49 @@ class BaseTrainer(Stateful, ABC):
             # HCCL reads this when creating communicators, before set_seed runs below.
             os.environ["HCCL_DETERMINISTIC"] = "true"
         timers("distributed_init").start()
-        initialize_distributed(backend=backend)
+        if backend == "fake" and getattr(self.config.accelerator, "pp_size", 1) > 1:
+            # A single fake process only stands for one pipeline stage, so a
+            # "successful" run would silently mean stage 0 alone. Fail fast
+            # instead of implying the full pipeline was exercised.
+            raise ValueError(
+                "training.backend='fake' supports pp_size == 1 only "
+                f"(got accelerator.pp_size={self.config.accelerator.pp_size}). "
+                "Pipeline-parallel questions need a real distributed run."
+            )
+        # A simulation carries its own identity: the rank it stands for and the
+        # world that rank belongs to. Both come from the unified dry_run block,
+        # so the process group and the shard arithmetic describe the same
+        # topology. A legacy level-0 block or a real run passes neither and
+        # keeps the launcher's identity.
+        dry_run = self.config.dry_run if isinstance(self.config.dry_run, DryRunConfig) else None
+        initialize_distributed(
+            backend=backend,
+            rank=dry_run.rank_id if dry_run is not None else None,
+            world_size=dry_run.world_size if dry_run is not None else None,
+        )
         timers("distributed_init").stop()
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
+        if dry_run is not None:
+            # Banner before any model work: everything this process writes is
+            # the work of one simulated rank, and a reader of the log has to be
+            # able to tell that from the first lines rather than from values
+            # that behave strangely.
+            logger.warning(
+                "DRY RUN | level: %s | collectives: local no-ops | compute: %s | "
+                "this process runs the code path of global rank %s of %s on %s:%s | "
+                "memory figures are this rank's %s; throughput and gradient values "
+                "are NOT a real run's.",
+                dry_run.level,
+                "real" if dry_run.level == 1 else "fake",
+                self.global_rank,
+                self.world_size,
+                get_device_type(),
+                self.local_rank,
+                "real allocator usage" if dry_run.level == 1 else "logical request bytes",
+            )
         if self.config.monitor.enabled and self.config.monitor.datasets.log_level:
             enable_dataset_logging(self.config.monitor.datasets.log_level)
 

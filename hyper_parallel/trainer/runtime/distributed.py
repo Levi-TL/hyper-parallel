@@ -125,7 +125,11 @@ def get_local_rank_safe() -> int:
     return 0
 
 
-def initialize_distributed(backend: str = "nccl") -> Any:
+def initialize_distributed(
+    backend: str = "nccl",
+    rank: Optional[int] = None,
+    world_size: Optional[int] = None,
+) -> Any:
     """Initialize the distributed process group.
 
     Calls dist.init_process_group if not already initialized.
@@ -133,8 +137,19 @@ def initialize_distributed(backend: str = "nccl") -> Any:
     Sets the current accelerator device from ``LOCAL_RANK`` before process
     group initialization.
 
+    The "fake" backend replaces collectives with local no-ops while compute
+    stays real. It never reads launcher variables on its own: torch skips
+    rendezvous for that backend, so the process group is built from the
+    ``rank`` and ``world_size`` given here. A real run leaves both unset and
+    lets the launcher's rendezvous fill them in.
+
     Args:
         backend: Requested communication backend.
+        rank: Global rank for the fake backend. ``None`` falls back to the
+            launcher's ``RANK`` (a plain ``python -m ...`` launch reads as
+            rank 0, which is what it is).
+        world_size: Rank count for the fake backend. ``None`` falls back to
+            the launcher's ``WORLD_SIZE`` (a plain launch reads as 1).
 
     Returns:
         The initialized distributed module.
@@ -145,17 +160,51 @@ def initialize_distributed(backend: str = "nccl") -> Any:
         get_torch_device().set_device(local_rank)
 
     if not dist.is_initialized():
-        effective_backend = backend
-        if backend == "nccl" and device_type == "npu":
-            effective_backend = "hccl"
-            logger.info("Using HCCL instead of NCCL on the NPU backend.")
-        elif backend == "nccl" and device_type == "cpu":
-            effective_backend = "gloo"
-            logger.warning(
-                "CUDA not available; falling back to '%s' backend for distributed.",
-                effective_backend,
+        if backend == "fake":
+            from hyper_parallel.distributed.fake_backend import (  # pylint: disable=C0415
+                ensure_fake_backend_supports_device,
+                verify_fake_backend_bound,
             )
-        dist.init_process_group(backend=effective_backend)
+
+            # torch binds a PG's backends per device type, and its fake backend
+            # lists cpu/cuda/hpu(/xpu) only. Any other accelerator (npu today)
+            # must be added to that list BEFORE init, otherwise the first
+            # collective raises "No backend type associated with device type".
+            needs_device_binding = device_type not in ("cpu", "cuda")
+            if needs_device_binding:
+                ensure_fake_backend_supports_device(device_type)
+            # The fake backend never runs env rendezvous, so torch would
+            # otherwise create the PG with its argument defaults (-1/-1) and
+            # every get_rank()/get_world_size() consumer would see a broken
+            # world. Callers that know the simulated identity (a dry run) pass
+            # it in; the fallbacks below describe a plain ``python -m ...``
+            # launch exactly (one process, rank 0), the same way LOCAL_RANK is
+            # read above.
+            if rank is None:
+                rank = int(os.environ.get("RANK", "0"))
+            if world_size is None:
+                world_size = int(os.environ.get("WORLD_SIZE", "1"))
+            dist.init_process_group(
+                backend="fake",
+                rank=rank,
+                world_size=world_size,
+            )
+            if needs_device_binding:
+                # Fail here, with the cause, instead of at the first NPU
+                # collective deep inside model construction.
+                verify_fake_backend_bound(device_type)
+        else:
+            effective_backend = backend
+            if backend == "nccl" and device_type == "npu":
+                effective_backend = "hccl"
+                logger.info("Using HCCL instead of NCCL on the NPU backend.")
+            elif backend == "nccl" and device_type == "cpu":
+                effective_backend = "gloo"
+                logger.warning(
+                    "CUDA not available; falling back to '%s' backend for distributed.",
+                    effective_backend,
+                )
+            dist.init_process_group(backend=effective_backend)
 
     return dist
 

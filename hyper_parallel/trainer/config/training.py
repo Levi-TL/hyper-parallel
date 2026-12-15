@@ -35,7 +35,10 @@ class TrainingConfig:
     global_batch_size: int = 8
     micro_batch_size: int = 1
 
-    backend: Literal["nccl", "hccl", "gloo"] = "nccl"
+    backend: Literal["nccl", "hccl", "gloo", "fake"] = "nccl"
+    """Distributed backend. ``"fake"`` replaces collectives with local no-ops
+    while compute stays real; it is selected by the dry_run block and rejected
+    when written without one."""
     max_grad_norm: float = 1.0
     init_device: Literal["meta", "cpu", "cuda", "npu"] = "meta"
     loss_aggregation: Literal["token_weighted", "rank_average"] = "token_weighted"

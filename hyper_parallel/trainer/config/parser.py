@@ -21,18 +21,22 @@ __all__ = [
 ]
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
 import yaml
 
+from hyper_parallel.trainer.config.dry_run import DryRunConfig
 from hyper_parallel.trainer.config.resolver import (
     ConfigResolutionError,
     replace_override_path,
     resolve_config,
 )
 from hyper_parallel.trainer.config.trainer import TrainerConfig
+
+_UNIFIED_DRY_RUN_FIELDS = ("level", "rank_id", "world_size")
 
 
 class _TrainingConfigLoader(yaml.SafeLoader):
@@ -83,6 +87,12 @@ def _apply_typed_overrides(
 ) -> TrainerConfig:
     """Parse CLI override values and apply them to the resolved configuration."""
     config_with_overrides = config
+    # ``dry_run`` is collected and applied once, after the other overrides. The
+    # unified block validates its whole identity (level/rank_id/world_size) at
+    # construction, so building it field by field would fail on token order
+    # alone (for example ``--dry_run.level=1 --dry_run.rank_id=3``).
+    dry_run_fields: dict[str, object] = {}
+    dry_run_source = ""
     for dot_path, raw_value in _parse_override_tokens(overrides):
         try:
             parsed_value = yaml.safe_load(raw_value)
@@ -91,6 +101,30 @@ def _apply_typed_overrides(
                 f"CLI.{dot_path}", f"invalid YAML value {raw_value!r}: {exc}"
             ) from exc
         parts = dot_path.split(".")
+        if parts[0] == "dry_run" and len(parts) > 1:
+            field_name = parts[1]
+            if len(parts) == 2 and field_name in _UNIFIED_DRY_RUN_FIELDS:
+                # ``--dry_run.level=1`` on a recipe without a ``dry_run``
+                # block: one recipe file serves real runs and simulated runs.
+                # Every other unset optional section keeps failing with
+                # "component was not selected by the YAML".
+                dry_run_fields[field_name] = parsed_value
+                dry_run_source = dot_path
+                continue
+            existing = config_with_overrides.dry_run
+            if isinstance(existing, Mapping) and not any(
+                    key in existing for key in _UNIFIED_DRY_RUN_FIELDS):
+                # Original level-0 recipes keep their ``ranks`` / ``snapshot``
+                # fields overrideable by the launcher-based flow.
+                config_with_overrides = replace_override_path(
+                    config_with_overrides, parts, parsed_value, path=""
+                )
+                continue
+            raise ConfigResolutionError(
+                f"CLI.{dot_path}",
+                f"unknown dry_run field {'.'.join(parts[1:])!r}: the block has "
+                "only level, rank_id and world_size",
+            )
         if len(parts) == 2 and parts[0] == "ops":
             selections = {**config_with_overrides.ops, parts[1]: parsed_value}
             try:
@@ -99,6 +133,25 @@ def _apply_typed_overrides(
                 raise ConfigResolutionError(f"CLI.{dot_path}", str(exc)) from exc
         else:
             config_with_overrides = replace_override_path(config_with_overrides, parts, parsed_value, path="")
+
+    if dry_run_fields:
+        if config_with_overrides.dry_run is None:
+            try:
+                config_with_overrides = replace(
+                    config_with_overrides, dry_run=DryRunConfig(**dry_run_fields)
+                )
+            except ValueError as exc:
+                raise ConfigResolutionError(f"CLI.{dry_run_source}", str(exc)) from exc
+        else:
+            for name, value in dry_run_fields.items():
+                try:
+                    config_with_overrides = replace_override_path(
+                        config_with_overrides, ["dry_run", name], value, path=""
+                    )
+                except ConfigResolutionError:
+                    raise
+                except (TypeError, ValueError) as exc:
+                    raise ConfigResolutionError(f"CLI.dry_run.{name}", str(exc)) from exc
     return config_with_overrides
 
 
@@ -142,7 +195,33 @@ def parse_training_args(argv: Sequence[str] | None = None) -> TrainerConfig:
     parser = argparse.ArgumentParser(description="HyperParallel training config")
     parser.add_argument("config_file", help="Path to the YAML training config")
     args, overrides = parser.parse_known_args(argv)
-    return load_training_config(args.config_file, overrides)
+    config = load_training_config(args.config_file, overrides)
+    _check_dry_run_world(config)
+    return config
+
+
+def _check_dry_run_world(config: TrainerConfig) -> None:
+    """Report an incomplete unified dry-run block at the entry point.
+
+    ``DryRunConfig`` already validates its fields; this maps a bad identity
+    onto its dotted configuration path for callers that only see the loaded
+    configuration.
+    """
+    dry_run = config.dry_run
+    if not isinstance(dry_run, DryRunConfig):
+        return
+    if dry_run.world_size is None:
+        raise ConfigResolutionError(
+            "$.dry_run.world_size",
+            "dry_run.world_size is required: it is the rank count of the "
+            "simulated world (for example --dry_run.world_size=8192).",
+        )
+    if dry_run.rank_id >= dry_run.world_size:
+        raise ConfigResolutionError(
+            "$.dry_run.rank_id",
+            f"dry_run.rank_id={dry_run.rank_id} must be inside the simulated "
+            f"world of size {dry_run.world_size}.",
+        )
 
 
 def load_training_config(

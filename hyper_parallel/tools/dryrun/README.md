@@ -44,6 +44,36 @@ allocation stack depth (`0` disables stack capture to reduce overhead for very
 large models). `ranks` must be unique, non-negative, and smaller than the
 launched `WORLD_SIZE`.
 
+## Unified Dry-Run Block (issue #2007)
+
+The unified block declares the simulated rank and world explicitly, and both
+levels run from one process:
+
+```yaml
+dry_run:
+  level: 1          # 0 = fake collectives + fake compute, 1 = fake collectives + real compute
+  rank_id: 3        # global rank this process stands for
+  world_size: 8192  # rank count of the simulated world
+```
+
+```bash
+python -m examples.training_demo.train_text path/to/training.yaml
+# or scripts/train_lm.py with the same recipe and block
+```
+
+- `level: 0` keeps the original FakeTensor logical-memory runner (fake
+  collectives + fake compute). It refuses a multi-process launch and builds the
+  declared world in this process.
+- `level: 1` runs the real training path with fake collectives on the declared
+  rank/world. Compute, allocator, weights and data stay real. It refuses
+  `checkpoint.is_async`, `dataloader.load_balance` and `checkpoint.restore_from`,
+  and writes artifacts (checkpoint directory) under `rank_{rank_id}`.
+- The recipe's real backend (`hccl` / `nccl` / `gloo`) is upgraded to `fake`
+  automatically; writing `training.backend: fake` without a `dry_run` block is
+  rejected.
+- `torchrun ... -m hyper_parallel.tools.dryrun recipe.yaml` with the original
+  `ranks` / `snapshot` block keeps working unchanged.
+
 ## Add A Custom Operator
 
 If dry-run reports `UnsupportedOperatorException`, register a shape-only

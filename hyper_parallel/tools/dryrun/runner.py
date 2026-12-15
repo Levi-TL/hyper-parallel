@@ -489,4 +489,9 @@ class HyperModelsDryRunRunner:
             return self._run_simulation(runtime, fake_mode, snapshot_path)
 
 
-__all__ = ["HyperModelsDryRunRunner"]
+# Compatibility re-export: the single-process level-1 entry used to live in
+# this module before the original FakeTensor runner (issue #610) was merged
+# back into the same package.
+from hyper_parallel.tools.dryrun.level1 import _scope_checkpoint_dir, run_dry_run  # noqa: E402
+
+__all__ = ["HyperModelsDryRunRunner", "run_dry_run"]
